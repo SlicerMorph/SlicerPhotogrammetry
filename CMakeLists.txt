@@ -23,6 +23,7 @@ include(${Slicer_USE_FILE})
 #-----------------------------------------------------------------------------
 # Extension modules
 add_subdirectory(PhotoMasking)
+add_subdirectory(ImageMasking)
 add_subdirectory(ClusterPhotos)
 add_subdirectory(VideoMasking)
 add_subdirectory(ODM)
