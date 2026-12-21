@@ -4,6 +4,8 @@ set(MODULE_NAME ODM)
 #-----------------------------------------------------------------------------
 set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
+  ${MODULE_NAME}Lib/__init__.py
+  ${MODULE_NAME}Lib/scale.py
   )
 
 set(MODULE_PYTHON_RESOURCES

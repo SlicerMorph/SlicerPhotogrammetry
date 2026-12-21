@@ -1,6 +1,6 @@
 # ODM User Guide
 
-ODM (OpenDroneMap) is a 3D Slicer module for photogrammetry reconstruction. It takes masked images from the PhotoMasking or VideoMasking modules and reconstructs them into a 3D textured model using NodeODM.
+ODM (OpenDroneMap) is a 3D Slicer module for photogrammetry reconstruction. It takes masked images from the ImageMasking, PhotoMasking or VideoMasking modules and reconstructs them into a 3D textured model using NodeODM.
 
 ## Table of Contents
 1. [Overview](#overview)
@@ -9,7 +9,7 @@ ODM (OpenDroneMap) is a 3D Slicer module for photogrammetry reconstruction. It t
    - [Installing and Launching NodeODM](#installing-and-launching-nodeodm)
    - [Stopping the NodeODM Container](#stopping-the-nodeodm-container)
 4. [Selecting the Masked Images Folder](#selecting-the-masked-images-folder)
-5. [Find-GCP and Marker Detection](#find-gcp-and-marker-detection)
+5. [Scale from ArUco Markers](#scale-from-aruco-markers)
 6. [Configuring and Running ODM Tasks](#configuring-and-running-odm-tasks)
 7. [Saving and Restoring Tasks](#saving-and-restoring-tasks)
 8. [Importing the Final 3D Model into Slicer](#importing-the-final-3d-model-into-slicer)
@@ -24,7 +24,7 @@ ODM (OpenDroneMap) is a 3D Slicer module for photogrammetry reconstruction. It t
 
 ### What ODM Allows You To Do
 1. **Launch and manage NodeODM** Docker containers for reconstruction.
-2. **Generate GCP data** (if you have marker coordinates) to obtain accurate physical dimensions of the specimens.
+2. **Scale the model** from the ArUco markers of one image set, to obtain accurate physical dimensions of the specimens.
 3. **Configure reconstruction parameters** with detailed tooltips for each option.
 4. **Monitor task progress** in real-time via console logs.
 5. **Download and import the final 3D model** back into Slicer for further inspection and visualization.
@@ -72,26 +72,22 @@ Before running a reconstruction task:
 1. Use the **Masked Images Folder** selector to point to your output folder containing masked images.
 2. This folder should contain:
    - Masked color images (`.jpg`)
-   - Binary mask files (`_mask.jpg`)
-   - Optionally, a `combined_gcp_list.txt` file for georeferencing
+   - Binary mask files (`_mask.png` or `_mask.jpg`)
+   - Usually one sub-folder per image set (acquisition)
 
-The masked images can come from either the [PhotoMasking](PhotoMasking.md) or [VideoMasking](VideoMasking.md) modules.
-
----
-
-## Find-GCP and Marker Detection
-
-This module supports generating a single **GCP (Ground Control Points) file** if you have images containing ArUco markers and a known coordinate file:
-
-1. **Clone Find-GCP**: Downloads the [Find-GCP](https://github.com/zsiki/Find-GCP) Python script into your Slicer environment.
-2. Provide your **Find-GCP Script** path (auto-filled if you clicked 'Clone') and your **GCP Coord File**.
-3. Pick the **ArUco Dictionary ID** you used when printing/generating your markers. Commonly `2` or `4`.
-4. Click **Generate GCP File from Images**. The script will produce `combined_gcp_list.txt` in your masked images folder, merging GCP references from all images.
-
-> **What is a GCP Coord File?**  
-> It lists real-world coordinates for each marker ID, ensuring the final reconstruction is positioned accurately in 3D space (e.g., for georeferencing) and has accurate physical dimensions.
+The masked images can come from the ImageMasking, [PhotoMasking](PhotoMasking.md) or [VideoMasking](VideoMasking.md) modules. Folders whose names start with `_` or `.` (for example ImageMasking's `_imagemasking` working folder) and downloaded results (`WebODM_*`) are not uploaded.
 
 ---
+
+## Scale from ArUco Markers
+
+The model is scaled by the ArUco markers of **one** image set. Markers are usually fixed to a turntable or to the ground, not to the specimen: when the specimen is turned over or moved between acquisitions, the markers stay where they are, so markers from different sets would contradict each other. Pick a set in which the markers stay fixed relative to the specimen in every photo.
+
+1. **Scale from**: choose the set. Each set is listed with the number of its photos that show markers; choose one with markers in many photos. *None* leaves the model unscaled.
+2. **Marker layout**: a text file with one `id x y z` line per marker, giving its position in mm (for example `gcp_coord.txt` in this repository).
+3. Run the task. The module writes `gcp_list.txt` (ODM ground control points) from the chosen set's markers and uploads it with the images; the console log reports how many markers and photos were used. A marker has to be seen in at least 3 photos, and at least 3 markers are needed.
+
+Masks from **ImageMasking** leave the markers out (they stay visible in the masked photos), so they are not reconstructed, and the marker positions found while masking are reused here. For folders from other masking modules the markers are detected when the task starts; choose their **Marker dictionary** (shown only then).
 
 ## Configuring and Running ODM Tasks
 
@@ -129,7 +125,7 @@ A list of advanced parameters is available, each with a **tooltip** for detailed
 3. Click **Run WebODM Task With Selected Parameters**.
 
 The module then:
-- Uploads your masked images (and optional `combined_gcp_list.txt`) to NodeODM.
+- Uploads your masked images (and `gcp_list.txt` when a set is chosen under **Scale**) to NodeODM.
 - Creates a new WebODM task using these parameters.
 
 ### Task Monitoring
@@ -167,5 +163,5 @@ From there, you can continue analyzing or refining in Slicer, or export to other
 - **More images = better results**: Use 50-200 images with good overlap (60-80% recommended).
 - **Consistent lighting**: Avoid shadows and reflections when photographing.
 - **Use a turntable setup**: Rotating the object while keeping the camera fixed produces consistent results.
-- **Include ArUco markers**: For accurate physical scale of your 3D model.
+- **Include ArUco markers**: For accurate physical scale of your 3D model. Keep them fixed relative to the specimen within the set you scale from.
 - **GPU acceleration**: Significantly speeds up reconstruction, especially for large image sets.

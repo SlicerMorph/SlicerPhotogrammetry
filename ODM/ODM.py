@@ -13,6 +13,7 @@ import slicer
 import subprocess
 import json
 from slicer.ScriptedLoadableModule import *
+from ODMLib import scale
 
 
 class ODM(ScriptedLoadableModule):
@@ -25,7 +26,8 @@ class ODM(ScriptedLoadableModule):
         self.parent.helpText = """ODM is a 3D Slicer module for managing NodeODM/WebODM 
         photogrammetry reconstruction tasks. This module provides tools to launch NodeODM, 
         configure reconstruction parameters, monitor task progress, and import the final 3D 
-        models into Slicer. It accepts masked images from either PhotoMasking or VideoMasking modules."""
+        models into Slicer. It accepts masked images from ImageMasking, PhotoMasking or VideoMasking.
+        The ArUco markers of one chosen set can scale the model (Scale section)."""
         
         self.parent.acknowledgementText = """This module was developed with support from the National Science 
         Foundation under grants DBI/2301405 and OAC/2118240 awarded to AMM at Seattle Children's Research Institute."""
@@ -105,17 +107,12 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # Set once the user types their own dataset name; stops it tracking the folder.
         self._datasetNameEdited = False
         
-        # GCP (Ground Control Points)
-        self.findGCPScriptSelector = None
-        self.generateGCPButton = None
-        self.gcpCoordFileSelector = None
-        self.arucoDictIDSpinBox = None
-        self.gcpListContent = ""
-        self.gcpCoordFilePath = ""
-        
-        # "Clone Find-GCP" button
-        self.cloneFindGCPButton = None
-        
+        # Scale (ArUco markers of one set -> ground control points)
+        self.markerLayoutSelector = None
+        self.scaleSetCombo = None
+        self.markerDictCombo = None
+        self.markerDictLabel = None
+
         # Manager for WebODM operations
         self.webODMManager = None
 
@@ -153,43 +150,41 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         manageWODMFormLayout.addRow(buttonRow)
         
         #
-        # Find-GCP Collapsible
+        # Scale: the markers of one set (one acquisition) scale the model
         #
-        findGCPCollapsible = ctk.ctkCollapsibleButton()
-        findGCPCollapsible.text = "Find-GCP"
-        self.layout.addWidget(findGCPCollapsible)
-        findGCPFormLayout = qt.QFormLayout(findGCPCollapsible)
-        
-        self.cloneFindGCPButton = qt.QPushButton("Clone Find-GCP")
-        findGCPFormLayout.addWidget(self.cloneFindGCPButton)
-        self.cloneFindGCPButton.connect('clicked(bool)', self.onCloneFindGCPClicked)
-        
-        self.findGCPScriptSelector = ctk.ctkPathLineEdit()
-        self.findGCPScriptSelector.filters = ctk.ctkPathLineEdit().Files
-        self.findGCPScriptSelector.setToolTip("Select path to Find-GCP.py script.")
-        findGCPFormLayout.addRow("Find-GCP Script:", self.findGCPScriptSelector)
-        
-        savedFindGCPScript = slicer.app.settings().value("ODM/findGCPScriptPath", "")
-        if os.path.isfile(savedFindGCPScript):
-            self.findGCPScriptSelector.setCurrentPath(savedFindGCPScript)
-        self.findGCPScriptSelector.connect('currentPathChanged(QString)', self.onFindGCPScriptChanged)
-        
-        self.gcpCoordFileSelector = ctk.ctkPathLineEdit()
-        self.gcpCoordFileSelector.filters = ctk.ctkPathLineEdit().Files
-        self.gcpCoordFileSelector.setToolTip("Select GCP coordinate file (required).")
-        findGCPFormLayout.addRow("GCP Coord File:", self.gcpCoordFileSelector)
-        
-        self.arucoDictIDSpinBox = qt.QSpinBox()
-        self.arucoDictIDSpinBox.setMinimum(0)
-        self.arucoDictIDSpinBox.setMaximum(99)
-        self.arucoDictIDSpinBox.setValue(2)
-        findGCPFormLayout.addRow("ArUco Dictionary ID:", self.arucoDictIDSpinBox)
-        
-        self.generateGCPButton = qt.QPushButton("Generate GCP File from Images")
-        findGCPFormLayout.addWidget(self.generateGCPButton)
-        self.generateGCPButton.connect('clicked(bool)', self.onGenerateGCPClicked)
-        self.generateGCPButton.setEnabled(True)
-        
+        scaleCollapsible = ctk.ctkCollapsibleButton()
+        scaleCollapsible.text = "Scale"
+        self.layout.addWidget(scaleCollapsible)
+        scaleFormLayout = qt.QFormLayout(scaleCollapsible)
+
+        self.scaleSetCombo = qt.QComboBox()
+        self.scaleSetCombo.setToolTip(
+            "The set whose ArUco markers scale the model. Use one acquisition in which the markers "
+            "stay fixed relative to the specimen; the markers of all other sets are ignored.")
+        scaleFormLayout.addRow("Scale from:", self.scaleSetCombo)
+
+        self.markerLayoutSelector = ctk.ctkPathLineEdit()
+        self.markerLayoutSelector.filters = ctk.ctkPathLineEdit().Files
+        self.markerLayoutSelector.nameFilters = ["Marker layout (*.txt *.csv)", "All files (*)"]
+        self.markerLayoutSelector.setToolTip(
+            "Text file with one 'id x y z' line per marker: its ID and position in mm.")
+        savedLayout = slicer.app.settings().value("ODM/markerLayoutPath", "")
+        if savedLayout and os.path.isfile(savedLayout):
+            self.markerLayoutSelector.setCurrentPath(savedLayout)
+        scaleFormLayout.addRow("Marker layout:", self.markerLayoutSelector)
+
+        # Only needed for folders that were not masked with ImageMasking (which saves the
+        # markers it found, with their dictionary); shown only then.
+        self.markerDictCombo = qt.QComboBox()
+        self.markerDictCombo.addItems(["DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_4X4_1000",
+                                       "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250", "DICT_6X6_50",
+                                       "DICT_6X6_250", "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11"])
+        self.markerDictLabel = qt.QLabel("Marker dictionary:")
+        scaleFormLayout.addRow(self.markerDictLabel, self.markerDictCombo)
+
+        self.scaleSetCombo.connect('currentIndexChanged(int)', self.updateScaleControls)
+        self.markerLayoutSelector.connect('currentPathChanged(QString)', self.onMarkerLayoutChanged)
+
         #
         # Launch WebODM Task Collapsible
         #
@@ -498,6 +493,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
 
     def onInputFolderChanged(self, folder):
         """Track the images folder, unless the user has named the dataset themselves."""
+        self.refreshScaleSets()
         if self._datasetNameEdited:
             return
         self.datasetNameLineEdit.setText(self.datasetNameFromFolder(folder))
@@ -531,154 +527,113 @@ class ODMWidget(ScriptedLoadableModuleWidget):
     #     # TODO: Implement restore functionality
     #     slicer.util.infoDisplay("Restore task functionality coming soon")
     
-    def onFindGCPScriptChanged(self, newPath):
-        """Save the Find-GCP script path to settings."""
-        if os.path.isfile(newPath):
-            slicer.app.settings().setValue("ODM/findGCPScriptPath", newPath)
-    
-    def onGenerateGCPClicked(self):
-        """Generate a combined GCP list file from all images in the input folder."""
-        import subprocess
-        import hashlib
-        
-        find_gcp_script = self.findGCPScriptSelector.currentPath
-        if not find_gcp_script or not os.path.isfile(find_gcp_script):
-            slicer.util.errorDisplay("Please select a valid Find-GCP.py script path.")
+    # ------------------------------------------------------------------ scale
+    def enter(self):
+        # Sets may have been masked (and markers found) since the folder was chosen.
+        self.refreshScaleSets()
+
+    def onMarkerLayoutChanged(self, path):
+        slicer.app.settings().setValue("ODM/markerLayoutPath", path)
+
+    def refreshScaleSets(self):
+        """List the sets of the images folder, with how many of their photos show markers."""
+        if self.scaleSetCombo is None:
             return
-        
-        self.gcpCoordFilePath = self.gcpCoordFileSelector.currentPath
-        if not self.gcpCoordFilePath or not os.path.isfile(self.gcpCoordFilePath):
-            slicer.util.errorDisplay("Please select a valid GCP coordinate file (required).")
-            return
-        
-        inputFolder = self.inputFolderSelector.directory
-        if not inputFolder or not os.path.isdir(inputFolder):
-            slicer.util.errorDisplay("Please select a valid input folder containing masked images.")
-            return
-        
-        # Output GCP file will be placed in the input folder
-        combinedOutputFile = os.path.join(inputFolder, "combined_gcp_list.txt")
-        
-        # Collect all image files from input folder
-        imageExtensions = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".JPG", ".JPEG", ".PNG")
-        allImages = []
-        for filename in os.listdir(inputFolder):
-            lower_fn = filename.lower()
-            # Exclude mask files (case-insensitive)
-            if filename.endswith(imageExtensions) and not lower_fn.endswith("_mask.jpg") and not lower_fn.endswith("_mask.jpeg") and not lower_fn.endswith("_mask.png"):
-                allImages.append(os.path.join(inputFolder, filename))
-        
-        if len(allImages) == 0:
-            slicer.util.warningDisplay("No images found in input folder. Nothing to do.")
-            return
-        
-        dict_id = self.arucoDictIDSpinBox.value
-        cmd = [
-            sys.executable,
-            find_gcp_script,
-            "-t", "ODM",
-            "-d", str(dict_id),
-            "-i", self.gcpCoordFilePath,
-            "--epsg", "3857",
-            "-o", combinedOutputFile
-        ]
-        cmd += allImages
-        
-        try:
-            slicer.util.infoDisplay("Running Find-GCP to produce a combined gcp_list.txt...")
-            subprocess.run(cmd, check=True)
-            
-            if os.path.isfile(combinedOutputFile):
-                with open(combinedOutputFile, "r") as f:
-                    self.gcpListContent = f.read()
-                
-                slicer.util.infoDisplay(
-                    f"Combined GCP list created successfully at:\n{combinedOutputFile}",
-                    autoCloseMsec=3500
-                )
+        previous = self.scaleSetCombo.currentData
+        self.scaleSetCombo.blockSignals(True)
+        self.scaleSetCombo.clear()
+        self.scaleSetCombo.addItem("None (model is not scaled)", "")
+        for name, folder in scale.find_sets(self.inputFolderSelector.directory).items():
+            nPhotos = len(scale.photos_in(folder))
+            try:
+                found = scale.saved_detections(folder)
+            except Exception:
+                found = None
+            if found is None:
+                text = f"{name}  \u2014  {nPhotos} photos, markers not detected yet"
             else:
-                slicer.util.warningDisplay(f"Find-GCP did not produce the file:\n{combinedOutputFile}")
-        
-        except subprocess.CalledProcessError as e:
-            slicer.util.warningDisplay(f"Find-GCP failed (CalledProcessError): {str(e)}")
-        except Exception as e:
-            slicer.util.warningDisplay(f"An error occurred running Find-GCP: {str(e)}")
-    
-    def onCloneFindGCPClicked(self):
-        """Clone the Find-GCP repository from GitHub."""
-        import shutil
-        from slicer.util import downloadFile, extractArchive
-        
-        # Paths we will use:
-        modulePath = os.path.dirname(slicer.modules.odm.path)
-        resourcesFolder = os.path.join(modulePath, "Resources")
-        os.makedirs(resourcesFolder, exist_ok=True)
-        
-        # 1) Where to save the downloaded .zip
-        zipFilePath = os.path.join(resourcesFolder, "Find-GCP.zip")
-        # 2) The name of the folder that GitHub's master.zip will produce
-        extractedFolderName = "Find-GCP-master"
-        # 3) Full path to that folder after extraction
-        cloneFolder = os.path.join(resourcesFolder, extractedFolderName)
-        # 4) The script we expect inside that extracted folder
-        scriptInsideClone = os.path.join(cloneFolder, "gcp_find.py")
-        
-        # If script already exists, just set the path and return
-        if os.path.isfile(scriptInsideClone):
-            self.findGCPScriptSelector.setCurrentPath(scriptInsideClone)
-            slicer.app.settings().setValue("ODM/findGCPScriptPath", scriptInsideClone)
-            slicer.util.infoDisplay(
-                f"Find-GCP already exists at:\n{scriptInsideClone}",
-                autoCloseMsec=2000
-            )
-            return
-        
-        # Direct download link for the .zip (refs/heads/master)
-        url = "https://github.com/SlicerMorph/Find-GCP/archive/refs/heads/master.zip"
-        
-        # Show downloading message (no auto-close, will update when done)
-        progressDialog = slicer.util.createProgressDialog(
-            labelText="Downloading Find-GCP from GitHub...",
-            maximum=0
-        )
-        progressDialog.show()
-        slicer.app.processEvents()
-        
+                text = f"{name}  \u2014  markers in {len(found)} of {nPhotos} photos"
+            self.scaleSetCombo.addItem(text, name)
+        index = max(0, self.scaleSetCombo.findData(previous)) if previous else 0
+        self.scaleSetCombo.setCurrentIndex(index)
+        self.scaleSetCombo.blockSignals(False)
+        self.updateScaleControls()
+
+    def updateScaleControls(self, unusedIndex=None):
+        name = self.scaleSetCombo.currentData
+        folder = scale.find_sets(self.inputFolderSelector.directory).get(name) if name else None
+        needsDictionary = bool(folder) and not os.path.isfile(os.path.join(folder, scale.MARKERS_FILE))
+        self.markerDictLabel.setVisible(needsDictionary)
+        self.markerDictCombo.setVisible(needsDictionary)
+        self.markerLayoutSelector.setEnabled(bool(name))
+
+    def prepareScaleGCP(self, inputFolder):
+        """
+        Write the GCP file from the markers of the chosen set.
+
+        Returns (path, note) -- path None when no set is chosen -- or None when the task
+        must not start (the user has been told why).
+        """
+        name = self.scaleSetCombo.currentData
+        if not name:
+            return None, "Scale: none (model is not scaled)"
+        folder = scale.find_sets(inputFolder).get(name)
+        if not folder:
+            slicer.util.errorDisplay(f"The set '{name}' is no longer in the images folder.")
+            return None
+        layoutPath = self.markerLayoutSelector.currentPath
+        if not layoutPath or not os.path.isfile(layoutPath):
+            slicer.util.errorDisplay(
+                f"To scale from '{name}', choose the marker layout file: one 'id x y z' line per "
+                "marker, with its position in mm.")
+            return None
         try:
-            downloadFile(url, zipFilePath)
+            layout = scale.read_layout(layoutPath)
         except Exception as e:
-            progressDialog.close()
-            slicer.util.errorDisplay(f"Failed to download Find-GCP zip:\n{str(e)}")
-            return
-        
-        # Update progress
-        progressDialog.labelText = "Extracting Find-GCP..."
-        slicer.app.processEvents()
-        
-        # Remove old folder if it exists
-        if os.path.isdir(cloneFolder):
-            shutil.rmtree(cloneFolder)
-        
-        # Extract the .zip
-        try:
-            extractArchive(zipFilePath, resourcesFolder)
-        except Exception as e:
-            progressDialog.close()
-            slicer.util.errorDisplay(f"Failed to extract Find-GCP: {str(e)}")
-            return
-        
-        progressDialog.close()
-        
-        # Verify the script exists
-        if os.path.isfile(scriptInsideClone):
-            self.findGCPScriptSelector.setCurrentPath(scriptInsideClone)
-            slicer.app.settings().setValue("ODM/findGCPScriptPath", scriptInsideClone)
-            slicer.util.infoDisplay(
-                f"Find-GCP ready at:\n{scriptInsideClone}",
-                autoCloseMsec=3000
-            )
-        else:
-            slicer.util.warningDisplay(f"gcp_find.py not found after extraction in:\n{cloneFolder}")
+            slicer.util.errorDisplay(f"Cannot read the marker layout:\n{e}")
+            return None
+
+        detections = scale.saved_detections(folder)
+        source = "found while masking"
+        if detections is None:
+            source = f"detected now ({self.markerDictCombo.currentText})"
+            progressDialog = slicer.util.createProgressDialog(
+                windowTitle="Scale", labelText=f"Finding markers in {name}...", maximum=100)
+            progressDialog.show()
+
+            def onProgress(done, total):
+                progressDialog.setValue(int(100 * done / max(1, total)))
+                slicer.app.processEvents()
+                return not progressDialog.wasCanceled
+
+            try:
+                detections = scale.detect(folder, self.markerDictCombo.currentText, onProgress)
+            except ImportError:
+                progressDialog.close()
+                slicer.util.errorDisplay(
+                    "Finding markers needs OpenCV with ArUco support (opencv-contrib-python). Mask the "
+                    "images with ImageMasking, which records the markers, or install that package.")
+                return None
+            finally:
+                progressDialog.close()
+            if detections is None:
+                return None  # cancelled
+
+        rows = scale.gcp_observations(detections, layout)
+        usable, nPhotos, counts = scale.summary(rows)
+        if len(usable) < 3:
+            seen = ", ".join(f"{m} ({c} photos)" for m, c in counts.items()) or "none"
+            slicer.util.errorDisplay(
+                f"Too few markers to scale from '{name}': a marker of the layout has to be seen in at "
+                f"least 3 photos, and at least 3 markers are needed.\n\nMarkers seen: {seen}\n\n"
+                "Choose another set, or None.")
+            return None
+        rows = [r for r in rows if r[6] in usable]
+        path = scale.write_gcp(os.path.join(inputFolder, scale.GCP_FILE), rows)
+        missing = sorted(set(layout) - set(usable))
+        note = (f"Scale: {len(usable)} markers from '{name}' ({source}), {len(rows)} observations in "
+                f"{nPhotos} photos" + (f"; not used: {', '.join(map(str, missing))}" if missing else ""))
+        return path, note
 
 
 class ODMManager:
@@ -875,31 +830,22 @@ class ODMManager:
             slicer.util.errorDisplay("Input folder is invalid. Please select a folder containing masked images.")
             return
 
-        # Collect masked images and mask files (JPG and PNG)
-        all_masked_color_images = []
-        all_mask_images = []
-        for root, dirs, files in os.walk(inputFolder):
-            for fn in files:
-                lower_fn = fn.lower()
-                # Check for color images (JPG/JPEG or PNG, but not masks)
-                if (lower_fn.endswith(".jpg") or lower_fn.endswith(".jpeg") or lower_fn.endswith(".png")) and not lower_fn.endswith("_mask.jpg") and not lower_fn.endswith("_mask.jpeg") and not lower_fn.endswith("_mask.png"):
-                    all_masked_color_images.append(os.path.join(root, fn))
-                # Check for mask images (JPG/JPEG or PNG)
-                elif lower_fn.endswith("_mask.jpg") or lower_fn.endswith("_mask.jpeg") or lower_fn.endswith("_mask.png"):
-                    all_mask_images.append(os.path.join(root, fn))
-
+        # Masked photos and their masks. Folders starting with '_' or '.' (e.g. ImageMasking's
+        # seeds) and downloaded results (WebODM_*) are not part of the dataset.
+        all_masked_color_images, all_mask_images = scale.upload_files(inputFolder)
         all_images = all_masked_color_images + all_mask_images
-        if len(all_images) == 0:
+        if len(all_masked_color_images) == 0:
             slicer.util.warningDisplay("No masked images (JPG/JPEG or PNG) found in input folder.")
             return
 
-        # Check for combined GCP file
-        combinedGCP = os.path.join(inputFolder, "combined_gcp_list.txt")
+        # Ground control points from the markers of the one set chosen under Scale
+        scaleResult = self.widget.prepareScaleGCP(inputFolder)
+        if scaleResult is None:
+            return
+        gcpPath, scaleNote = scaleResult
         files_to_upload = all_images[:]
-        if os.path.isfile(combinedGCP):
-            files_to_upload.append(combinedGCP)
-        else:
-            slicer.util.infoDisplay("No combined_gcp_list.txt found. Proceeding without GCP...")
+        if gcpPath:
+            files_to_upload.append(gcpPath)
 
         # Node.__init__ does not talk to the network, so this is the first call that
         # actually proves the node is up -- and it tells us what is already queued.
@@ -1004,9 +950,11 @@ class ODMManager:
         self.widget.webodmLogTextEdit.append(f"Task '{shortTaskName}' queued on {dashboardUrl}")
         self.widget.webodmLogTextEdit.append(f"  node task UUID: {self.webodmTask.uuid}")
         self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
+        self.widget.webodmLogTextEdit.append(f"  {scaleNote}")
 
         recordPath = self.writeTaskRecord(
-            inputFolder, shortTaskName, dashboardUrl, params, len(all_images))
+            inputFolder, shortTaskName, dashboardUrl, params, len(all_images),
+            scaleFrom=self.widget.scaleSetCombo.currentData or None)
         if recordPath:
             self.widget.webodmLogTextEdit.append(f"  task record: {recordPath}")
 
@@ -1113,7 +1061,7 @@ class ODMManager:
         """The record sits beside the results: WebODM_<name>.json next to WebODM_<name>/."""
         return os.path.join(inputFolder, f"WebODM_{taskName}.json")
 
-    def writeTaskRecord(self, inputFolder, taskName, dashboardUrl, params, imageCount):
+    def writeTaskRecord(self, inputFolder, taskName, dashboardUrl, params, imageCount, scaleFrom=None):
         """
         Write down the tie between this folder and the node's task.
 
@@ -1133,6 +1081,7 @@ class ODMManager:
             "image_count": imageCount,
             "output_folder": f"WebODM_{taskName}",
             "options": params,
+            "scale_from": scaleFrom,
         }
         path = self.taskRecordPath(inputFolder, taskName)
         try:

@@ -63,7 +63,8 @@ class ImageMasking(ScriptedLoadableModule):
         self.parent.dependencies = []
         self.parent.contributors = ["Oshane Thomas (SCRI), A. Murat Maga (SCRI)"]
         self.parent.helpText = """Masks photogrammetry image sets with SAM 2 (seed a few images, propagate
-through each set). ArUco markers are kept in the masks."""
+through each set). ArUco markers stay visible in the masked images but are left out of the masks, so
+they are not reconstructed; the ODM module can use one set's markers to scale the model."""
         self.parent.acknowledgementText = """This module was developed with support from the National Science
 Foundation under grants DBI/2301405 and OAC/2118240 awarded to AMM at Seattle Children's Research Institute.
 Uses Meta's SAM 2 (Apache 2.0)."""
@@ -191,7 +192,7 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         acts.addWidget(self.acceptButton)
         v.addLayout(acts)
         legend = qt.QLabel(f'<span style="color:{_hex(SPECIMEN_RGB)}">\u25a0</span> specimen &nbsp;&nbsp; '
-                           f'<span style="color:{_hex(MARKER_RGB)}">\u25a0</span> markers (kept)')
+                           f'<span style="color:{_hex(MARKER_RGB)}">\u25a0</span> markers (kept in photos, not reconstructed)')
         v.addWidget(legend)
 
         # --- run -------------------------------------------------------------
@@ -203,16 +204,11 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for k, label in engine.ORDERINGS.items():
             self.orderCombo.addItem(label, k)
         f.addRow("Image order:", self.orderCombo)
-        mk = qt.QHBoxLayout()
-        self.markersCheck = qt.QCheckBox("Keep ArUco markers")
-        self.markersCheck.checked = True
         self.arucoCombo = qt.QComboBox()
         self.arucoCombo.addItems(["DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_4X4_1000",
                                   "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250", "DICT_6X6_50", "DICT_6X6_250",
                                   "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11"])
-        mk.addWidget(self.markersCheck)
-        mk.addWidget(self.arucoCombo, 1)
-        f.addRow(mk)
+        f.addRow("ArUco markers:", self.arucoCombo)
         self.saveMaskedCheck = qt.QCheckBox("Save masked images (for ODM)")
         self.saveMaskedCheck.checked = True
         f.addRow(self.saveMaskedCheck)
@@ -270,7 +266,7 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.stopButton.clicked.connect(self.onStop)
         for w in (self.orderCombo, self.arucoCombo):
             w.currentIndexChanged.connect(lambda *_: self.refreshSetTable())
-        for w in (self.markersCheck, self.saveMaskedCheck, self.forceCheck):
+        for w in (self.saveMaskedCheck, self.forceCheck):
             w.toggled.connect(lambda *_: self.refreshSetTable())
 
         self.previewTimer = qt.QTimer()
@@ -575,7 +571,7 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return {
             "model": label, "checkpoint": ckpt, "device": self.device(),
             "ordering": self.orderCombo.currentData, "overlap": self.overlapSpin.value,
-            "chunk_size": self.chunkSpin.value, "markers": self.markersCheck.checked,
+            "chunk_size": self.chunkSpin.value,
             "aruco_dict": self.arucoCombo.currentText, "marker_pad": 0.25,
             "save_masked": self.saveMaskedCheck.checked, "jpeg_quality": self.qualitySpin.value,
             "force": self.forceCheck.checked, "state_dir": self.stateDir(),
@@ -674,8 +670,6 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # ---------------------------------------------------------------- image
     def detectWorkMarkers(self):
-        if not self.markersCheck.checked:
-            return None
         try:
             mm, _, n = engine.MarkerMasker(self.arucoCombo.currentText, 0.25).marker_mask(
                 np.asarray(self.work.mean(axis=2), np.uint8))
