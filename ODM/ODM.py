@@ -1316,8 +1316,13 @@ class ODMManager:
 
         newLines = info.output or []
         if len(newLines) > 0:
-            for line in newLines:
-                self.widget.webodmLogTextEdit.append(line)
+            # A reconnect starts from line 0 and a long task has 100k+ lines: appending them
+            # one by one re-lays out the text box each time and freezes Slicer. Show only the
+            # tail, in a single append.
+            maxLines = 500
+            if len(newLines) > maxLines:
+                self.widget.webodmLogTextEdit.append(f"... {len(newLines) - maxLines} earlier lines not shown ...")
+            self.widget.webodmLogTextEdit.append("\n".join(newLines[-maxLines:]))
             self.lastWebODMOutputLineIndex += len(newLines)
 
         statusLine = f"Status: {info.status.name}, Progress: {info.progress}%"
