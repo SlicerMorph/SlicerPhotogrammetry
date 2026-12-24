@@ -701,6 +701,25 @@ class ODMManager:
         self.webodmTimer = None
         self.lastWebODMOutputLineIndex = 0
 
+    @staticmethod
+    def gpuDeviceGroupArgs(devicePath="/dev/nvidiactl"):
+        """
+        Return the docker arguments that let the container's non-root user open the GPU.
+
+        Some systems (e.g. those set up with "vglserver_config -f") restrict the NVIDIA
+        device files to a group. NodeODM runs as a non-root user outside that group, and
+        ODM then falls back to the CPU without an error, so add the group to the container.
+        """
+        try:
+            info = os.stat(devicePath)
+        except OSError:
+            return []
+        openToAll = (info.st_mode & 0o006) == 0o006
+        openToGroup = (info.st_mode & 0o060) == 0o060
+        if openToAll or not openToGroup or info.st_gid == 0:
+            return []
+        return ["--group-add", str(info.st_gid)]
+
     def onLaunchWebODMClicked(self):
         """
         Launch NodeODM container with GPU support on port 3002
@@ -769,8 +788,10 @@ class ODMManager:
         slicer.util.infoDisplay("Launching nodeodm:gpu container on port 3002...")
         cmd = [
             "docker", "run", "--rm", "-d",
-            "-p", "3002:3000",
+            # NodeODM runs without an access token, so publish it on this machine only.
+            "-p", "127.0.0.1:3002:3000",
             "--gpus", "all",
+            *self.gpuDeviceGroupArgs(),
             "--name", "slicer-webodm-3002",
             "-v", f"{local_folder}:/var/www/data",
             "opendronemap/nodeodm:gpu"
