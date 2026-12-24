@@ -52,6 +52,7 @@ The ODM module includes tools to manage NodeODM:
    - Checks for Docker.  
    - Pulls the `opendronemap/nodeodm:gpu` image if not present.  
    - Attempts to start the container on **port 3002** with GPU enabled.  
+   - The container accepts connections from this computer only. To use a node from another computer, start NodeODM there yourself.  
 
 2. Click the **Launch NodeODM** button to start the service.
 
