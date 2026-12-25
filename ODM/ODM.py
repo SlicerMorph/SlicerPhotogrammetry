@@ -903,26 +903,6 @@ class ODMManager:
             return []
         return ["--group-add", str(info.st_gid)]
 
-
-    @staticmethod
-    def gpuDeviceGroupArgs(devicePath="/dev/nvidiactl"):
-        """
-        Return the docker arguments that let the container's non-root user open the GPU.
-
-        Some systems (e.g. those set up with "vglserver_config -f") restrict the NVIDIA
-        device files to a group. NodeODM runs as a non-root user outside that group, and
-        ODM then falls back to the CPU without an error, so add the group to the container.
-        """
-        try:
-            info = os.stat(devicePath)
-        except OSError:
-            return []
-        openToAll = (info.st_mode & 0o006) == 0o006
-        openToGroup = (info.st_mode & 0o060) == 0o060
-        if openToAll or not openToGroup or info.st_gid == 0:
-            return []
-        return ["--group-add", str(info.st_gid)]
-
     def onLaunchWebODMClicked(self):
         """
         Launch NodeODM container with GPU support on port 3002
