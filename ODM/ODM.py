@@ -13,7 +13,7 @@ import slicer
 import subprocess
 import json
 from slicer.ScriptedLoadableModule import *
-from ODMLib import scale
+from ODMLib import memory, pipeline, scale, scalecheck
 
 
 class ODM(ScriptedLoadableModule):
@@ -81,35 +81,55 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             "texturing-single-material": True,
             "use-3dmesh": True,
         }
+        self.baselineParams.update(pipeline.TASK_OPTIONS)
         
         # WebODM parameter levels
         self.factorLevels = {
             "ignore-gsd": [False, True],
             "matcher-neighbors": [16, 0, 8, 10, 12, 24],
             "mesh-octree-depth": [12, 13, 14],
-            "mesh-size": [300000, 500000, 750000, 1000000],
-            "min-num-features": [50000, 10000, 20000],
+            "mesh-size": [300000, 500000, 750000, 1000000, 3000000],
+            "min-num-features": [2500, 10000, 20000, 50000],
             "pc-filter": [1, 2, 3, 4, 5],
-            "depthmap-resolution": [3072, 2048, 4096, 8192],
             "matcher-type": ["flann", "bow", "bruteforce"],
             "feature-type": ["dspsift", "akaze", "hahog", "orb", "sift"],
             "feature-quality": ["ultra", "medium", "high"],
             "pc-quality": ["high", "medium", "ultra"],
             "optimize-disk-space": [True, False],
-            "rerun": ["openmvs", "dataset", "split", "merge", "opensfm"],
             "no-gpu": [False, True],
+        }
+        # Preselected values, where that is not the first of the list. Together with the
+        # first entries above these are the settings the pipeline of a launched node
+        # (ODMLib/pipeline.py) was measured with, on 15 mountain beaver skulls and a
+        # primate skull (720 photos, two cameras, two specimen poses, in one task):
+        # pc-filter 1 deleted real bone where few photos saw it; 2500 features place the
+        # cameras as well as 10000 because photo sets that share too few get more on
+        # their own.
+        self.factorDefaults = {
+            "mesh-size": 3000000,
+            "pc-filter": 5,
+            "feature-type": "hahog",
+            "pc-quality": "ultra",
         }
         self.factorComboBoxes = {}
         
         # Dataset name and concurrency
         self.datasetNameLineEdit = None
         self.maxConcurrencySpinBox = None
+        self.expectedMemoryLabel = None
+        self.expectedDiskLabel = None
+        self.memoryEstimateTimer = None
         # Set once the user types their own dataset name; stops it tracking the folder.
         self._datasetNameEdited = False
         
         # Scale (ArUco markers of one set -> ground control points)
         self.markerLayoutSelector = None
+        self.markerLayoutLabel = None
         self.scaleSetCombo = None
+        # Set once the user picks a set (or None) themselves; until then the set whose
+        # markers can do most is preselected.
+        self._scaleSetChosen = False
+        self._imagesFolderChosen = False
         self.markerDictCombo = None
         self.markerDictLabel = None
 
@@ -132,6 +152,9 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         
         self.inputFolderSelector = ctk.ctkDirectoryButton()
         self.inputFolderSelector.setToolTip("Select the folder containing masked images from PhotoMasking or VideoMasking")
+        # A new button stands on the current directory, often the home folder. That is not a
+        # choice (see imagesFolder), so it is not shown as one.
+        self.inputFolderSelector.text = "Choose the folder with the masked images..."
         inputFormLayout.addRow("Masked Images Folder:", self.inputFolderSelector)
         
         #
@@ -171,7 +194,10 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         savedLayout = slicer.app.settings().value("ODM/markerLayoutPath", "")
         if savedLayout and os.path.isfile(savedLayout):
             self.markerLayoutSelector.setCurrentPath(savedLayout)
-        scaleFormLayout.addRow("Marker layout:", self.markerLayoutSelector)
+        # Only needed when the set's markers do not bring their own layout (a known target
+        # such as the turntable ring does); shown only then.
+        self.markerLayoutLabel = qt.QLabel("Marker layout:")
+        scaleFormLayout.addRow(self.markerLayoutLabel, self.markerLayoutSelector)
 
         # Only needed for folders that were not masked with ImageMasking (which saves the
         # markers it found, with their dictionary); shown only then.
@@ -183,6 +209,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         scaleFormLayout.addRow(self.markerDictLabel, self.markerDictCombo)
 
         self.scaleSetCombo.connect('currentIndexChanged(int)', self.updateScaleControls)
+        self.scaleSetCombo.connect('activated(int)', self.onScaleSetChosen)
         self.markerLayoutSelector.connect('currentPathChanged(QString)', self.onMarkerLayoutChanged)
 
         #
@@ -219,59 +246,55 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         parameterTooltips = {
             "ignore-gsd": (
                 "Ignore Ground Sampling Distance (GSD). A memory/processor-hungry setting if true.\n"
-                "Ordinarily, GSD caps maximum resolution. Use with caution.\nDefault: False"
+                "Ordinarily, GSD caps maximum resolution. Use with caution.\nODM default: False"
             ),
             "matcher-neighbors": (
                 "Perform image matching with the nearest images based on GPS exif data.\n"
-                "Set to 0 to match by triangulation.\nDefault: 0"
+                "Set to 0 to match by triangulation.\nODM default: 0"
             ),
             "mesh-octree-depth": (
                 "Octree depth used in mesh reconstruction. Increase for more vertices.\n"
-                "Typical range 8-12.\nDefault: 11"
+                "Typical range 8-12.\nODM default: 11"
             ),
             "mesh-size": (
-                "Max vertex count for the output mesh.\nDefault: 200000"
+                "Max vertex count for the output mesh.\nODM default: 200000"
             ),
             "min-num-features": (
                 "Minimum number of features to extract per image.\n"
-                "Higher values can help with low-overlap areas but increase processing.\nDefault: 10000"
+                "Higher values can help with low-overlap areas but increase processing.\n"
+                "A node started with 'Launch NodeODM' raises the number by itself (up to 4x)\n"
+                "when photo sets share too few features to be joined.\nODM default: 10000"
             ),
             "pc-filter": (
                 "Filters the point cloud by removing outliers.\n"
-                "Value = # of standard deviations from local mean.\nDefault: 5"
-            ),
-            "depthmap-resolution": (
-                "Sets the resolution for depth maps.\n"
-                "Higher values = more detail, but more memory/time.\nTypical range 2048..8192.\nDefault: 2048"
+                "Value = # of standard deviations from local mean; lower removes more.\n"
+                "Low values (1-2) also delete real surface where few photos see it,\n"
+                "such as the inside of a braincase.\nODM default: 5"
             ),
             "matcher-type": (
                 "Matcher algorithm: bruteforce, bow, or flann.\n"
                 "FLANN is slower but stable, BOW is faster but might miss matches,\n"
-                "BRUTEFORCE is slow but robust.\nDefault: flann"
+                "BRUTEFORCE is slow but robust.\nODM default: flann"
             ),
             "feature-type": (
                 "Keypoint/descriptor algorithm: akaze, dspsift, hahog, orb, sift.\n"
-                "Default: dspsift"
+                "The preselected hahog is the one this module's reconstructions were\n"
+                "measured with.\nODM default: dspsift"
             ),
             "feature-quality": (
                 "Feature extraction quality: ultra, high, medium, low, lowest.\n"
-                "Higher quality = better features, but slower.\nDefault: high"
+                "Higher quality = better features, but slower.\nODM default: high"
             ),
             "pc-quality": (
                 "Point cloud quality: ultra, high, medium, low, lowest.\n"
-                "Higher = denser cloud, more resources.\nDefault: medium"
+                "Higher = denser cloud, more resources.\nODM default: medium"
             ),
             "optimize-disk-space": (
                 "Delete large intermediate files to reduce disk usage.\n"
-                "Prevents partial pipeline restarts.\nDefault: False"
-            ),
-            "rerun": (
-                "Rerun only a specific pipeline stage and stop.\n"
-                "Options: dataset, split, merge, opensfm, openmvs, etc.\n"
-                "Default: (none)"
+                "Prevents partial pipeline restarts.\nODM default: False"
             ),
             "no-gpu": (
-                "Disable GPU usage even if available.\nDefault: False"
+                "Disable GPU usage even if available.\nODM default: False"
             ),
         }
         
@@ -280,6 +303,8 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             combo = qt.QComboBox()
             for val in levels:
                 combo.addItem(str(val))
+            if factorName in self.factorDefaults:
+                combo.setCurrentIndex(combo.findText(str(self.factorDefaults[factorName])))
             
             # Assign tooltip
             if factorName in parameterTooltips:
@@ -290,17 +315,18 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             self.factorComboBoxes[factorName] = combo
             webodmTaskFormLayout.addRow(f"{factorName}:", combo)
         
-        # Max concurrency - default to number of CPUs minus 1
-        cpu_count = os.cpu_count() or 16
-        default_concurrency = max(1, cpu_count - 1)
-        
+        # Max concurrency: one thread per processor core of this computer. A node on another
+        # computer is asked for its own count when the task is sent, and the value is lowered to it.
+        default_concurrency = memory.physical_cores()
+
         self.maxConcurrencySpinBox = qt.QSpinBox()
-        self.maxConcurrencySpinBox.setRange(1, 256)
+        self.maxConcurrencySpinBox.setRange(1, max(default_concurrency, os.cpu_count() or 1))
         self.maxConcurrencySpinBox.setValue(default_concurrency)
         self.maxConcurrencySpinBox.setToolTip(
-            f"Maximum number of processes used by WebODM.\n"
-            f"Default: {default_concurrency} (system CPUs - 1).\n"
-            "Higher values = faster but more memory usage."
+            f"Threads and worker processes the task may use.\n"
+            f"Default: {default_concurrency}, the processor cores of this computer.\n"
+            "Never more than the node has: the value is lowered to the node's count when the task is sent.\n"
+            "Fewer threads need less memory and take longer."
         )
         webodmTaskFormLayout.addRow("max-concurrency:", self.maxConcurrencySpinBox)
         
@@ -314,7 +340,21 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             "Type your own and it stops following the folder."
         )
         webodmTaskFormLayout.addRow("name:", self.datasetNameLineEdit)
-        
+
+        # Memory the task is expected to need, against what the node has; follows the folder,
+        # the node and the parameters above.
+        self.expectedMemoryLabel = qt.QLabel("")
+        self.expectedMemoryLabel.setWordWrap(True)
+        webodmTaskFormLayout.addRow("Expected memory:", self.expectedMemoryLabel)
+        self.expectedDiskLabel = qt.QLabel("")
+        self.expectedDiskLabel.setWordWrap(True)
+        webodmTaskFormLayout.addRow("Expected disk space:", self.expectedDiskLabel)
+        self._photoSurvey = (None, None)
+        self.memoryEstimateTimer = qt.QTimer(self.expectedMemoryLabel)  # goes away with the panel
+        self.memoryEstimateTimer.setSingleShot(True)
+        self.memoryEstimateTimer.setInterval(400)
+        self.memoryEstimateTimer.connect('timeout()', self.updateMemoryEstimate)
+
         self.launchWebODMTaskButton = qt.QPushButton("Run NodeODM Task With Selected Parameters")
         self.launchWebODMTaskButton.setToolTip(
             "Uploads the images and queues one reconstruction task on the node.\n"
@@ -389,7 +429,9 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # never tripped by our own updates.
         self.inputFolderSelector.connect('directoryChanged(QString)', self.onInputFolderChanged)
         self.datasetNameLineEdit.connect('textEdited(QString)', self.onDatasetNameEdited)
-        self.onInputFolderChanged(self.inputFolderSelector.directory)
+        self.maxConcurrencySpinBox.connect('valueChanged(int)', self.scheduleMemoryEstimate)
+        for factorName in ("pc-quality", "mesh-size"):
+            self.factorComboBoxes[factorName].connect('currentIndexChanged(int)', self.scheduleMemoryEstimate)
         # self.saveTaskButton.connect('clicked(bool)', self.onSaveTaskClicked)
         # self.restoreTaskButton.connect('clicked(bool)', self.onRestoreTaskClicked)
         
@@ -400,6 +442,11 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         
         # Initialize WebODM manager
         self.webODMManager = ODMManager(widget=self)
+
+    def pipelineFolder(self):
+        """Where the copies of ODM's files that a launched node uses are kept (per user)."""
+        settingsFolder = os.path.dirname(slicer.app.slicerUserSettingsFilePath)
+        return os.path.join(settingsFolder, "ODM", "pipeline")
 
     def ensure_webodm_folder_permissions(self):
         """Ensure the WebODM folder exists with proper permissions."""
@@ -491,9 +538,18 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         """
         return self.sanitizeDatasetName(os.path.basename(os.path.normpath(folder or "")))
 
+    def imagesFolder(self):
+        """The folder the user chose, or "" while none is chosen: the button's initial directory
+        must never be searched (it can be a home folder with network drives in it)."""
+        return self.inputFolderSelector.directory if self._imagesFolderChosen else ""
+
     def onInputFolderChanged(self, folder):
         """Track the images folder, unless the user has named the dataset themselves."""
+        self._imagesFolderChosen = True
+        self.inputFolderSelector.text = ""  # show the folder itself
+        self._scaleSetChosen = False  # another folder: its own best set is preselected
         self.refreshScaleSets()
+        self.scheduleMemoryEstimate()
         if self._datasetNameEdited:
             return
         self.datasetNameLineEdit.setText(self.datasetNameFromFolder(folder))
@@ -508,6 +564,81 @@ class ODMWidget(ScriptedLoadableModuleWidget):
     def onNodeAddressChanged(self, unusedValue=None):
         """Keep the dashboard link in sync with the IP/port fields."""
         self.updateNodeDashboardLink()
+        self.scheduleMemoryEstimate()
+
+    # ------------------------------------------------------------------ memory
+    def scheduleMemoryEstimate(self, unusedValue=None):
+        """Refresh the expected-memory line shortly; changes arriving together are answered once."""
+        if getattr(self, "memoryEstimateTimer", None):
+            self.memoryEstimateTimer.start()
+
+    def photoSurvey(self, folder):
+        """Photo count, size and object share of the folder (memory.survey), kept until the files change."""
+        if not folder or not os.path.isdir(folder):
+            return None
+        photos, masks = scale.upload_files(folder, limit_seconds=3)  # runs while the panel waits
+        key = (folder, len(photos), len(masks))
+        if self._photoSurvey[0] != key:
+            self._photoSurvey = (key, memory.survey(photos, masks) if photos else None)
+        return self._photoSurvey[1]
+
+    def nodeResources(self, timeout=2):
+        """(memory installed GB, memory free GB, processors) of the node, or None when it does not answer."""
+        try:
+            from pyodm import Node
+            info = Node(self.nodeIPLineEdit.text.strip(), self.nodePortSpinBox.value, timeout=timeout).info()
+            return info.total_memory / 2.0 ** 30, info.available_memory / 2.0 ** 30, info.cpu_cores
+        except Exception:
+            return None
+
+    def memoryEstimate(self, found, resources, threads=None):
+        """memory.estimate for the parameters on the panel; threads are limited to the node's processors."""
+        threads = threads or self.maxConcurrencySpinBox.value
+        if resources and resources[2]:
+            threads = min(threads, resources[2])
+        return memory.estimate(found, threads, self.factorComboBoxes["pc-quality"].currentText,
+                               int(self.factorComboBoxes["mesh-size"].currentText),
+                               resources[0] if resources else None)
+
+    def nodeDiskFree(self):
+        """(GB free, folder) where a node on this computer keeps its tasks, or (None, None): another
+        computer's disk cannot be asked."""
+        try:
+            if self.nodeIPLineEdit.text.strip() not in ("127.0.0.1", "localhost"):
+                return None, None
+            containerId = pipeline.local_container_on_port(self.nodePortSpinBox.value)
+            folder = pipeline.container_data_folder(containerId) if containerId else None
+            if not folder:
+                return None, None
+            import shutil
+            return shutil.disk_usage(folder).free / 2.0 ** 30, folder
+        except Exception:
+            return None, None
+
+    def updateMemoryEstimate(self):
+        try:
+            found = self.photoSurvey(self.imagesFolder())
+            if not found:
+                for label in (self.expectedMemoryLabel, self.expectedDiskLabel):
+                    label.setText("")
+                    label.setStyleSheet("")
+                return
+            resources = self.nodeResources()
+            est = self.memoryEstimate(found, resources)
+            installed, free = (resources[0], resources[1]) if resources else (None, None)
+            self.expectedMemoryLabel.setText(memory.summary(est, installed, free))
+            concern = memory.exceeds(est, installed, free)
+            self.expectedMemoryLabel.setStyleSheet("color: #c0392b; font-weight: bold;" if concern else "")
+            need = memory.disk(found, self.factorComboBoxes["pc-quality"].currentText, est["in_groups"])
+            free, where = self.nodeDiskFree()
+            self.expectedDiskLabel.setText(memory.disk_summary(need, free, where))
+            tight = free is not None and need > free
+            self.expectedDiskLabel.setStyleSheet("color: #c0392b; font-weight: bold;" if tight else "")
+        except Exception as e:
+            self.expectedMemoryLabel.setText(f"could not be estimated ({e})")
+            self.expectedMemoryLabel.setStyleSheet("")
+            self.expectedDiskLabel.setText("")
+            self.expectedDiskLabel.setStyleSheet("")
 
     def updateNodeDashboardLink(self):
         url = self.nodeDashboardUrl()
@@ -531,40 +662,60 @@ class ODMWidget(ScriptedLoadableModuleWidget):
     def enter(self):
         # Sets may have been masked (and markers found) since the folder was chosen.
         self.refreshScaleSets()
+        self.scheduleMemoryEstimate()
 
     def onMarkerLayoutChanged(self, path):
         slicer.app.settings().setValue("ODM/markerLayoutPath", path)
 
+    def onScaleSetChosen(self, unusedIndex=None):
+        self._scaleSetChosen = True
+
     def refreshScaleSets(self):
-        """List the sets of the images folder, with how many of their photos show markers."""
+        """List the sets of the images folder, with what their markers can do."""
         if self.scaleSetCombo is None:
             return
         previous = self.scaleSetCombo.currentData
         self.scaleSetCombo.blockSignals(True)
         self.scaleSetCombo.clear()
         self.scaleSetCombo.addItem("None (model is not scaled)", "")
-        for name, folder in scale.find_sets(self.inputFolderSelector.directory).items():
+        found_sets = scale.find_sets(self.imagesFolder())
+        # Of the sets that show a known target only one is offered: the specimen is turned over
+        # between sets, so any second one would contradict it.
+        targets = {name: scale.saved_target(folder) for name, folder in found_sets.items()}
+        best = scale.scale_set(targets)
+        for name, folder in found_sets.items():
+            if best and targets[name] is not None and name != best:
+                continue
             nPhotos = len(scale.photos_in(folder))
             try:
                 found = scale.saved_detections(folder)
+                target = scale.saved_target(folder)
             except Exception:
-                found = None
-            if found is None:
+                found = target = None
+            if target is not None:
+                text = f"{name}  \u2014  {scale.target_text(target)}"
+            elif found is None:
                 text = f"{name}  \u2014  {nPhotos} photos, markers not detected yet"
             else:
                 text = f"{name}  \u2014  markers in {len(found)} of {nPhotos} photos"
             self.scaleSetCombo.addItem(text, name)
-        index = max(0, self.scaleSetCombo.findData(previous)) if previous else 0
+        index = self.scaleSetCombo.findData(previous) if previous else (0 if self._scaleSetChosen else -1)
+        if index < 0:  # nothing chosen yet, or the chosen set is no longer offered
+            index = max(0, self.scaleSetCombo.findData(best)) if best else 0
         self.scaleSetCombo.setCurrentIndex(index)
         self.scaleSetCombo.blockSignals(False)
         self.updateScaleControls()
 
     def updateScaleControls(self, unusedIndex=None):
         name = self.scaleSetCombo.currentData
-        folder = scale.find_sets(self.inputFolderSelector.directory).get(name) if name else None
+        folder = scale.find_sets(self.imagesFolder()).get(name) if name else None
         needsDictionary = bool(folder) and not os.path.isfile(os.path.join(folder, scale.MARKERS_FILE))
         self.markerDictLabel.setVisible(needsDictionary)
         self.markerDictCombo.setVisible(needsDictionary)
+        # A set whose markers were read as a known target brings its own layout.
+        ownLayout = bool(folder) and scale.saved_target(folder) is not None
+        self.markerLayoutLabel.setVisible(not ownLayout)
+        self.markerLayoutSelector.setVisible(not ownLayout)
         self.markerLayoutSelector.setEnabled(bool(name))
 
     def prepareScaleGCP(self, inputFolder):
@@ -575,26 +726,54 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         must not start (the user has been told why).
         """
         name = self.scaleSetCombo.currentData
+        self.scaleLayoutUsed = None
         if not name:
             return None, "Scale: none (model is not scaled)"
         folder = scale.find_sets(inputFolder).get(name)
         if not folder:
             slicer.util.errorDisplay(f"The set '{name}' is no longer in the images folder.")
             return None
-        layoutPath = self.markerLayoutSelector.currentPath
-        if not layoutPath or not os.path.isfile(layoutPath):
-            slicer.util.errorDisplay(
-                f"To scale from '{name}', choose the marker layout file: one 'id x y z' line per "
-                "marker, with its position in mm.")
-            return None
-        try:
-            layout = scale.read_layout(layoutPath)
-        except Exception as e:
-            slicer.util.errorDisplay(f"Cannot read the marker layout:\n{e}")
-            return None
 
+        # A known target (the turntable ring) brings its layout, in design coordinates. It was
+        # read while masking, or is looked for now in a folder masked by another module.
+        layout, extra = None, ""
+        target = scale.saved_target(folder)
         detections = scale.saved_detections(folder)
         source = "found while masking"
+        if target is None and detections is None:
+            found = self.findTarget(folder, name)
+            if found is None:
+                return None  # cancelled
+            if found:
+                target, detections = found["target"], scale.saved_detections(folder) or {
+                    fn: {int(i): c for i, c in ids.items()} for fn, ids in found["images"].items()}
+                source = "ring found now"
+                self.refreshScaleSets()
+        if target is not None:
+            layout = scale.target_layout(target)
+            if not layout:
+                slicer.util.errorDisplay(
+                    f"The set '{name}' shows no scale markers"
+                    + (f":\n{target['reason']}" if target.get("reason") else ".")
+                    + "\n\nChoose another set, or None.")
+                return None
+            nSticks = scale.target_sticks(target)
+            source += f", ring with {nSticks} stick{'s' if nSticks != 1 else ''}"
+            if target.get("status") != "ready":
+                extra = "; too few sticks: height and handedness of the model will not be checked"
+        else:
+            layoutPath = self.markerLayoutSelector.currentPath
+            if not layoutPath or not os.path.isfile(layoutPath):
+                slicer.util.errorDisplay(
+                    f"To scale from '{name}', choose the marker layout file: one 'id x y z' line per "
+                    "marker, with its position in mm.")
+                return None
+            try:
+                layout = scale.read_layout(layoutPath)
+            except Exception as e:
+                slicer.util.errorDisplay(f"Cannot read the marker layout:\n{e}")
+                return None
+
         if detections is None:
             source = f"detected now ({self.markerDictCombo.currentText})"
             progressDialog = slicer.util.createProgressDialog(
@@ -630,10 +809,51 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             return None
         rows = [r for r in rows if r[6] in usable]
         path = scale.write_gcp(os.path.join(inputFolder, scale.GCP_FILE), rows)
+        # What the finished cameras are checked against after the run (scalecheck.py).
+        sticks = {s["id"]: s.get("stick", s["id"]) for s in (target or {}).get("sticks", [])}
+        self.scaleLayoutUsed = {
+            "layout": {str(m): list(layout[m]) for m in usable},
+            "sticks": {str(m): s for m, s in sticks.items() if m in usable},
+        }
         missing = sorted(set(layout) - set(usable))
         note = (f"Scale: {len(usable)} markers from '{name}' ({source}), {len(rows)} observations in "
-                f"{nPhotos} photos" + (f"; not used: {', '.join(map(str, missing))}" if missing else ""))
+                f"{nPhotos} photos" + (f"; not used: {', '.join(map(str, missing))}" if missing else "") + extra)
         return path, note
+
+    def findTarget(self, folder, name):
+        """
+        Look for a known marker target in a set that was not masked with ImageMasking.
+
+        Returns the set's markers when one is found, False when not, None when cancelled.
+        The photos are read in background threads so that the dialog stays alive.
+        """
+        import threading
+        state = {"done": 0, "total": 1, "result": False, "error": None, "cancel": False}
+        progressDialog = slicer.util.createProgressDialog(
+            windowTitle="Scale", labelText=f"Looking for the marker ring in {name}...", maximum=100)
+        progressDialog.show()
+
+        def onProgress(done, total):
+            state["done"], state["total"] = done, total
+
+        def work():
+            try:
+                state["result"] = scale.find_target(folder, onProgress, lambda: state["cancel"])
+            except Exception as e:
+                state["error"] = e
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        while thread.is_alive():
+            progressDialog.setValue(int(100 * state["done"] / max(1, state["total"])))
+            slicer.app.processEvents()
+            state["cancel"] = bool(progressDialog.wasCanceled)
+            thread.join(0.1)
+        progressDialog.close()
+        if state["error"] is not None:
+            logging.warning(f"ODM: looking for a marker target failed: {state['error']}")
+            return False
+        return state["result"]
 
 
 class ODMManager:
@@ -649,12 +869,40 @@ class ODMManager:
      - Importing the completed model into Slicer
     """
 
+    # NodeODM's result archive when the cameras are wanted too. Giving a list replaces
+    # NodeODM's own, so what this module uses of that is repeated here.
+    CAMERAS_FILE = os.path.join("opensfm", "reconstruction.json")
+    RESULT_PATHS_WITH_CAMERAS = ["odm_texturing", "odm_georeferencing", "odm_report", "cameras.json",
+                                 "images.json", "task_output.txt", "log.json", "opensfm/reconstruction.json"]
+
     def __init__(self, widget):
         self.widget = widget
         self.webodmTask = None
         self.webodmOutDir = None
         self.webodmTimer = None
         self.lastWebODMOutputLineIndex = 0
+        # What the pipeline's checks on camera placement have said during the monitored task.
+        self.placementChecks = []
+
+    @staticmethod
+    def gpuDeviceGroupArgs(devicePath="/dev/nvidiactl"):
+        """
+        Return the docker arguments that let the container's non-root user open the GPU.
+
+        Some systems (e.g. those set up with "vglserver_config -f") restrict the NVIDIA
+        device files to a group. NodeODM runs as a non-root user outside that group, and
+        ODM then falls back to the CPU without an error, so add the group to the container.
+        """
+        try:
+            info = os.stat(devicePath)
+        except OSError:
+            return []
+        openToAll = (info.st_mode & 0o006) == 0o006
+        openToGroup = (info.st_mode & 0o060) == 0o060
+        if openToAll or not openToGroup or info.st_gid == 0:
+            return []
+        return ["--group-add", str(info.st_gid)]
+
 
     def onLaunchWebODMClicked(self):
         """
@@ -679,16 +927,16 @@ class ODMManager:
         # Check if image exists, pull if needed
         try:
             check_process = subprocess.run(
-                ["docker", "images", "-q", "opendronemap/nodeodm:gpu"],
+                ["docker", "images", "-q", pipeline.IMAGE],
                 capture_output=True,
                 text=True,
                 check=True
             )
             image_id = check_process.stdout.strip()
             if not image_id:
-                slicer.util.infoDisplay("nodeodm:gpu not found, pulling latest (this may take a while).")
+                slicer.util.infoDisplay("The NodeODM image is not on this computer yet; downloading it (about 9 GB, this may take a while).")
                 pull_process = subprocess.run(
-                    ["docker", "pull", "opendronemap/nodeodm:gpu"],
+                    ["docker", "pull", pipeline.IMAGE],
                     text=True
                 )
                 if pull_process.returncode != 0:
@@ -720,16 +968,42 @@ class ODMManager:
             slicer.util.infoDisplay("Creating local WebODM folder...")
             os.makedirs(local_folder, exist_ok=True)
         
+        # The container runs ODM with corrected copies of some of ODM's own files, made
+        # from the image at every launch (see ODMLib/pipeline.py).
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            pipelineFolder, pipelineProblem = pipeline.build(self.widget.pipelineFolder())
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        if pipelineFolder is None:
+            proceed = slicer.util.confirmYesNoDisplay(
+                "This module's corrections to ODM could not be prepared for the installed "
+                f"nodeodm:gpu image:\n{pipelineProblem}\n\n"
+                "The node can be launched with ODM as it is. Reconstructions then take several "
+                "times longer and use more memory, and photo sets taken from different camera "
+                "positions or specimen poses can be joined wrongly (the specimen appears twice) "
+                "without any error.\n\nLaunch the node with ODM as it is?"
+            )
+            if not proceed:
+                return
+
         # Launch container with volume mount
         slicer.util.infoDisplay("Launching nodeodm:gpu container on port 3002...")
         cmd = [
             "docker", "run", "--rm", "-d",
-            "-p", "3002:3000",
+            # NodeODM runs without an access token, so publish it on this machine only.
+            "-p", "127.0.0.1:3002:3000",
             "--gpus", "all",
+            *self.gpuDeviceGroupArgs(),
+            # Named device files keep the cards when the host's services are reloaded (any
+            # package upgrade does that); with --gpus alone a running node then loses them.
+            *pipeline.gpu_device_arguments(),
             "--name", "slicer-webodm-3002",
             "-v", f"{local_folder}:/var/www/data",
-            "opendronemap/nodeodm:gpu"
         ]
+        if pipelineFolder:
+            cmd += pipeline.docker_arguments(pipelineFolder)
+        cmd.append(pipeline.IMAGE)
         try:
             subprocess.run(cmd, check=True)
             slicer.util.infoDisplay("WebODM launched successfully on port 3002.")
@@ -737,6 +1011,7 @@ class ODMManager:
             self.widget.nodePortSpinBox.setValue(3002)
             slicer.app.settings().setValue("ODM/WebODMIP", "127.0.0.1")
             slicer.app.settings().setValue("ODM/WebODMPort", "3002")
+            self.widget.scheduleMemoryEstimate()
         except Exception as e:
             slicer.util.errorDisplay(f"Failed to launch WebODM container:\n{str(e)}")
 
@@ -825,7 +1100,7 @@ class ODMManager:
             slicer.util.errorDisplay(f"Failed to connect to Node at {node_ip}:{node_port}\n{str(e)}")
             return
 
-        inputFolder = self.widget.inputFolderSelector.directory
+        inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay("Input folder is invalid. Please select a folder containing masked images.")
             return
@@ -837,6 +1112,37 @@ class ODMManager:
         if len(all_masked_color_images) == 0:
             slicer.util.warningDisplay("No masked images (JPG/JPEG or PNG) found in input folder.")
             return
+
+        # A node on this computer that was started without the pipeline (by an older
+        # version of this module, or by hand) runs ODM as it is.
+        if node_ip in ("127.0.0.1", "localhost"):
+            containerId = pipeline.local_container_on_port(node_port)
+            if containerId and pipeline.container_runs_pipeline(containerId) is False:
+                proceed = slicer.util.confirmYesNoDisplay(
+                    "This NodeODM node was not started by this version of the module, so it runs "
+                    "ODM as it is.\n\n"
+                    "The task will take several times longer and use more memory, and photo sets "
+                    "taken from different camera positions or specimen poses can be joined wrongly "
+                    "(the specimen appears twice) without any error.\n\n"
+                    "'Launch NodeODM' restarts the node with this module's corrections.\n\n"
+                    "Run the task on this node as it is?"
+                )
+                if not proceed:
+                    return
+            # A node that has lost its graphics card still accepts tasks and finishes them,
+            # on the processor, without any error.
+            gpuWanted = self.widget.factorComboBoxes["no-gpu"].currentText.lower() != "true"
+            if containerId and gpuWanted and pipeline.container_gpu_usable(containerId) is False:
+                proceed = slicer.util.confirmYesNoDisplay(
+                    "This NodeODM node can no longer use the graphics card.\n\n"
+                    "This happens to a running node when the computer's services are reloaded, "
+                    "for example by a software update. The task would still finish, but its depth "
+                    "maps would be made on the processor, several times slower.\n\n"
+                    "'Stop Node' followed by 'Launch NodeODM' gives the node its card back.\n\n"
+                    "Run the task on this node as it is?"
+                )
+                if not proceed:
+                    return
 
         # Ground control points from the markers of the one set chosen under Scale
         scaleResult = self.widget.prepareScaleGCP(inputFolder)
@@ -889,7 +1195,40 @@ class ODMManager:
                 except ValueError:
                     params[factorName] = chosen_str
 
+        # Never more threads than the node has processors.
+        threadNote = None
         params["max-concurrency"] = self.widget.maxConcurrencySpinBox.value
+        if nodeInfo.cpu_cores and params["max-concurrency"] > nodeInfo.cpu_cores:
+            threadNote = (f"max-concurrency lowered from {params['max-concurrency']} to {nodeInfo.cpu_cores}, "
+                          "the number of processors the node has")
+            params["max-concurrency"] = nodeInfo.cpu_cores
+
+        # Memory the task is expected to need, against what the node has installed and free.
+        memoryNote = None
+        try:
+            found = self.widget.photoSurvey(inputFolder)
+            resources = (nodeInfo.total_memory / 2.0 ** 30, nodeInfo.available_memory / 2.0 ** 30, nodeInfo.cpu_cores)
+            est = self.widget.memoryEstimate(found, resources, params["max-concurrency"])
+            memoryNote = "expected memory: " + memory.summary(est, resources[0], resources[1])
+            question = memory.warning(found, est, params["pc-quality"], params["mesh-size"], resources[0], resources[1])
+        except Exception as e:
+            question = None
+            memoryNote = f"expected memory could not be estimated ({e})"
+        if question and not slicer.util.confirmYesNoDisplay(question):
+            return
+
+        # Disk space the task is expected to need, against what is free where the node keeps its tasks.
+        diskNote = None
+        try:
+            need = memory.disk(found, params["pc-quality"], est["in_groups"])
+            free, where = self.widget.nodeDiskFree()
+            diskNote = "expected disk space: " + memory.disk_summary(need, free, where)
+            question = memory.disk_warning(found, need, params["pc-quality"], free, where)
+        except Exception as e:
+            question = None
+            diskNote = f"expected disk space could not be estimated ({e})"
+        if question and not slicer.util.confirmYesNoDisplay(question):
+            return
         
         # Generate task name based on parameters (creates a short hash-based name)
         # Sanitize here too: the field is free text, and folder-tracking stops the moment
@@ -923,7 +1262,12 @@ class ODMManager:
                 files=files_to_upload,
                 options=params,
                 name=shortTaskName,
-                progress_callback=onUploadProgress
+                progress_callback=onUploadProgress,
+                # NodeODM's own step after ODM only builds a web point-cloud viewer.
+                skip_post_processing=True,
+                # With a scale set, the final cameras are returned as well: the scale check
+                # compares them with the markers (they are not in NodeODM's own list).
+                outputs=self.RESULT_PATHS_WITH_CAMERAS if gcpPath else []
             )
         except Exception as e:
             createError = e
@@ -951,14 +1295,20 @@ class ODMManager:
         self.widget.webodmLogTextEdit.append(f"  node task UUID: {self.webodmTask.uuid}")
         self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
         self.widget.webodmLogTextEdit.append(f"  {scaleNote}")
+        for note in (threadNote, memoryNote, diskNote):
+            if note:
+                self.widget.webodmLogTextEdit.append(f"  {note}")
 
         recordPath = self.writeTaskRecord(
             inputFolder, shortTaskName, dashboardUrl, params, len(all_images),
-            scaleFrom=self.widget.scaleSetCombo.currentData or None)
+            scaleFrom=self.widget.scaleSetCombo.currentData or None,
+            scaleLayout=getattr(self.widget, "scaleLayoutUsed", None))
         if recordPath:
             self.widget.webodmLogTextEdit.append(f"  task record: {recordPath}")
 
         self.lastWebODMOutputLineIndex = 0
+        # What the pipeline's checks on camera placement have said during the monitored task.
+        self.placementChecks = []
 
         if self.webodmTimer:
             self.webodmTimer.stop()
@@ -1061,7 +1411,8 @@ class ODMManager:
         """The record sits beside the results: WebODM_<name>.json next to WebODM_<name>/."""
         return os.path.join(inputFolder, f"WebODM_{taskName}.json")
 
-    def writeTaskRecord(self, inputFolder, taskName, dashboardUrl, params, imageCount, scaleFrom=None):
+    def writeTaskRecord(self, inputFolder, taskName, dashboardUrl, params, imageCount, scaleFrom=None,
+                        scaleLayout=None):
         """
         Write down the tie between this folder and the node's task.
 
@@ -1082,6 +1433,9 @@ class ODMManager:
             "output_folder": f"WebODM_{taskName}",
             "options": params,
             "scale_from": scaleFrom,
+            # marker positions (mm) the GCP file was written from, and which of them are sticks
+            "scale_layout": (scaleLayout or {}).get("layout"),
+            "scale_sticks": (scaleLayout or {}).get("sticks"),
         }
         path = self.taskRecordPath(inputFolder, taskName)
         try:
@@ -1092,6 +1446,49 @@ class ODMManager:
             self.widget.webodmLogTextEdit.append(f"  (could not write task record: {e})")
             return None
         return path
+
+    def checkScale(self, outDir):
+        """
+        Compare the finished cameras with the markers the model was scaled from: size,
+        height and handedness (ODMLib/scalecheck.py). The result goes into the log and the
+        task record; a failure is shown, and nothing is rescaled or deleted.
+        """
+        recordPath = outDir + ".json"
+        try:
+            with open(recordPath) as f:
+                record = json.load(f)
+        except Exception:
+            return  # not a task of this folder: nothing to check against
+        layout, setName = record.get("scale_layout"), record.get("scale_from")
+        if not layout or not setName:
+            return
+        log = self.widget.webodmLogTextEdit
+        try:
+            setFolder = scale.find_sets(os.path.dirname(outDir)).get(setName)
+            markers = scale.saved_markers(setFolder) if setFolder else None
+            camerasPath = os.path.join(outDir, self.CAMERAS_FILE)
+            if not markers or not os.path.isfile(camerasPath):
+                log.append("Scale check not possible: "
+                           + ("the final cameras are not in the results." if markers else
+                              f"the markers of '{setName}' are no longer in the images folder."))
+                return
+            sticks = {int(m): s for m, s in (record.get("scale_sticks") or {}).items()}
+            result = scalecheck.check(markers.get("images", {}), layout,
+                                      scalecheck.read_reconstruction(camerasPath), list(sticks), sticks)
+        except Exception as e:
+            log.append(f"Scale check not possible: {e}")
+            return
+        log.append(result["message"])
+        record["scale_check"] = result
+        try:
+            with open(recordPath, "w") as f:
+                json.dump(record, f, indent=2, sort_keys=True)
+        except Exception as e:
+            log.append(f"  (could not write the scale check to the task record: {e})")
+        if result["status"] == scalecheck.FAILED:
+            slicer.util.warningDisplay(
+                f"{result['message']}\n\nThe model does not agree with the scale markers of '{setName}'. "
+                f"The results are kept as they are, in:\n{outDir}\nNothing was rescaled.")
 
     def readTaskRecords(self, inputFolder):
         """uuid -> record, for every job submitted from this folder."""
@@ -1139,7 +1536,7 @@ class ODMManager:
             )
             return
 
-        inputFolder = self.widget.inputFolderSelector.directory
+        inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay(
                 "Select the masked images folder first - it is where the results are downloaded to."
@@ -1227,6 +1624,8 @@ class ODMManager:
         self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
 
         self.lastWebODMOutputLineIndex = 0
+        # What the pipeline's checks on camera placement have said during the monitored task.
+        self.placementChecks = []
         self._stopMonitoringTimer()
         self.webodmTimer = qt.QTimer()
         self.webodmTimer.setInterval(5000)
@@ -1273,6 +1672,7 @@ class ODMManager:
                 self.widget.webodmLogTextEdit.append(f"... {len(newLines) - maxLines} earlier lines not shown ...")
             self.widget.webodmLogTextEdit.append("\n".join(newLines[-maxLines:]))
             self.lastWebODMOutputLineIndex += len(newLines)
+            self._collectPlacementChecks(newLines)
 
         statusLine = f"Status: {info.status.name}, Progress: {info.progress}%"
         if info.status.name.lower() == "queued":
@@ -1293,6 +1693,7 @@ class ODMManager:
         slicer.app.processEvents()
 
         if info.status.name.lower() == "completed":
+            self._reportPlacementChecks()
             self.widget.webodmLogTextEdit.append(f"Task completed! Downloading results to {self.webodmOutDir} ...")
             slicer.app.processEvents()
             try:
@@ -1301,22 +1702,43 @@ class ODMManager:
                 slicer.util.infoDisplay(f"Results downloaded to:\n{self.webodmOutDir}")
             except Exception as e:
                 slicer.util.warningDisplay(f"Download failed: {str(e)}")
+            else:
+                self.checkScale(self.webodmOutDir)
 
             self._stopMonitoringTimer()
             self.webodmTask = None
             self._updateTaskButtons()
         elif info.status.name.lower() in ["failed", "canceled"]:
+            self._reportPlacementChecks()
             self.widget.webodmLogTextEdit.append("Task failed or canceled. Stopping.")
             slicer.app.processEvents()
             self._stopMonitoringTimer()
             self.webodmTask = None
             self._updateTaskButtons()
 
+    def _collectPlacementChecks(self, lines):
+        """
+        Keep what the pipeline's checks print: on camera placement (mirror guard, block
+        join, pose guard), which say whether the model can be trusted, and on the graphics
+        card, which says when a task ran on the processor. They are otherwise lost among
+        tens of thousands of log lines.
+        """
+        for line in lines:
+            for tag in ("[mirror guard]", "[block join]", "[pose guard]", "[gpu check]"):
+                at = line.find(tag)
+                if at >= 0 and line[at:].strip() not in self.placementChecks:
+                    self.placementChecks.append(line[at:].strip())
+
+    def _reportPlacementChecks(self):
+        if self.placementChecks:
+            self.widget.webodmLogTextEdit.append(
+                "Checks on camera placement:\n  " + "\n  ".join(self.placementChecks))
+
     def onImportModelClicked(self):
         """
         Import the reconstructed 3D model (OBJ) into Slicer
         """
-        inputFolder = self.widget.inputFolderSelector.directory
+        inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay("No input folder selected.")
             return

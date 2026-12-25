@@ -23,7 +23,7 @@ from slicer.util import VTKObservationMixin
 MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 if MODULE_DIR not in sys.path:
     sys.path.insert(0, MODULE_DIR)
-from ImageMaskingLib import engine  # noqa: E402  (numpy-only at import time)
+from ImageMaskingLib import engine, markerring  # noqa: E402  (numpy-only at import time)
 
 LAYOUT_ID = 1013
 LAYOUT_XML = """
@@ -47,6 +47,7 @@ LAYOUT_XML = """
 
 SPECIMEN_RGB = (0.20, 0.55, 1.00)
 MARKER_RGB = (1.00, 0.60, 0.10)
+IMAGE_JUMP = 15  # images the << and >> buttons move
 FLAG_TEXT = {"empty": "empty", "area_jump": "size jump", "fragmented": "in pieces",
              "seeds_disagree": "seeds disagree"}
 
@@ -135,13 +136,14 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         setsBox.text = "Sets"
         self.layout.addWidget(setsBox)
         v = qt.QVBoxLayout(setsBox)
-        self.setTable = qt.QTableWidget(0, 4)
-        self.setTable.setHorizontalHeaderLabels(["Set", "Images", "Seed images", "Status"])
+        self.setTable = qt.QTableWidget(0, 5)
+        self.setTable.setHorizontalHeaderLabels(["Set", "Images", "Seed images", "Status", "Scale markers"])
         hh = self.setTable.horizontalHeader()
         hh.setSectionResizeMode(0, qt.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(1, qt.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(2, qt.QHeaderView.Stretch)
         hh.setSectionResizeMode(3, qt.QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(4, qt.QHeaderView.ResizeToContents)
         self.setTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
         self.setTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
         self.setTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
@@ -154,20 +156,30 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.layout.addWidget(imageBox)
         v = qt.QVBoxLayout(imageBox)
         nav = qt.QHBoxLayout()
+        self.jumpBackButton = qt.QPushButton("<<")
+        self.jumpBackButton.setMaximumWidth(36)
+        self.jumpBackButton.toolTip = f"Back {IMAGE_JUMP} images"
         self.prevButton = qt.QPushButton("<")
         self.prevButton.setMaximumWidth(36)
+        self.prevButton.toolTip = "Previous image"
         self.frameSpin = qt.QSpinBox()
         self.frameSpin.setMinimum(1)
         self.frameSpin.setMinimumWidth(60)
         self.frameSpin.keyboardTracking = False  # jump when Enter is pressed, not on every digit
         self.nextButton = qt.QPushButton(">")
         self.nextButton.setMaximumWidth(36)
+        self.nextButton.toolTip = "Next image"
+        self.jumpForwardButton = qt.QPushButton(">>")
+        self.jumpForwardButton.setMaximumWidth(36)
+        self.jumpForwardButton.toolTip = f"Forward {IMAGE_JUMP} images"
         self.flaggedButton = qt.QPushButton("Show only flagged")
         self.flaggedButton.checkable = True
         self.flaggedButton.toolTip = "Step only through images whose mask may be wrong"
+        nav.addWidget(self.jumpBackButton)
         nav.addWidget(self.prevButton)
         nav.addWidget(self.frameSpin)
         nav.addWidget(self.nextButton)
+        nav.addWidget(self.jumpForwardButton)
         nav.addWidget(self.flaggedButton)
         v.addLayout(nav)
         self.imageState = qt.QLabel("")
@@ -204,11 +216,15 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for k, label in engine.ORDERINGS.items():
             self.orderCombo.addItem(label, k)
         f.addRow("Image order:", self.orderCombo)
+        # Known targets first (their geometry is built in, so scale needs nothing more), then
+        # plain ArUco dictionaries for any other target (userData: target name, or None).
         self.arucoCombo = qt.QComboBox()
-        self.arucoCombo.addItems(["DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_4X4_1000",
-                                  "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250", "DICT_6X6_50", "DICT_6X6_250",
-                                  "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11"])
-        f.addRow("ArUco markers:", self.arucoCombo)
+        for name, label in engine.MARKER_TARGETS.items():
+            self.arucoCombo.addItem(label, name)
+        self.arucoCombo.insertSeparator(self.arucoCombo.count)
+        for d in engine.MARKER_DICTIONARIES:
+            self.arucoCombo.addItem(d, None)
+        f.addRow("Scale markers:", self.arucoCombo)
         self.saveMaskedCheck = qt.QCheckBox("Save masked images (for ODM)")
         self.saveMaskedCheck.checked = True
         f.addRow(self.saveMaskedCheck)
@@ -255,6 +271,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.setTable.itemSelectionChanged.connect(self.onSetSelected)
         self.prevButton.clicked.connect(lambda: self.step(-1))
         self.nextButton.clicked.connect(lambda: self.step(1))
+        self.jumpBackButton.clicked.connect(lambda: self.step(-IMAGE_JUMP))
+        self.jumpForwardButton.clicked.connect(lambda: self.step(IMAGE_JUMP))
         self.frameSpin.valueChanged.connect(self.onFrameSpin)
         self.flaggedButton.toggled.connect(self.onFlaggedToggled)
         self.includeButton.toggled.connect(lambda on: self.onToolToggled(self.includeButton, on))
@@ -534,14 +552,44 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     seeds[fn] = dict(s, maskPath=mp)
             self.sets[name] = {"folder": folder, "files": files, "seeds": seeds}
         self.curSet = self.curFile = None  # nothing of the previous folder may stay on screen
+        self.restoreMarkerChoice()
         self.loadReports()
         self.refreshSetTable()
         self.setTable.blockSignals(True)
         self.setTable.selectRow(0)
         self.setTable.blockSignals(False)
         self.onSetSelected()  # always redraw, even if row 0 was already selected
+        if self.process is None:   # keep the messages of a run that is still going
+            self.logText.clear()   # nothing of the previous folder may stay in the log either
         self.log(f"{len(self.sets)} sets in {inp}")
         self.ensureModel()
+
+    def restoreMarkerChoice(self):
+        """Show the marker target this output folder was last run with, so that opening a
+        finished folder does not ask for it to be masked again. A new folder gets the first entry."""
+        choice = None
+        try:
+            jobPath = os.path.join(self.stateDir(), "job.json")
+            if os.path.isfile(jobPath):
+                with open(jobPath) as f:
+                    o = json.load(f).get("options", {})
+                choice = (o.get("marker_target"), o.get("aruco_dict"))
+            else:
+                for name in self.sets:
+                    m = markerring.read_markers(os.path.join(self.outputDir.directory, name, engine.MARKERS_FILE))
+                    if m:
+                        choice = ((m.get("target") or {}).get("name"), m.get("dictionary"))
+                        break
+        except (OSError, ValueError):
+            choice = None
+        index = 0
+        if choice:
+            target, dictionary = choice
+            found = self.arucoCombo.findData(target) if target else self.arucoCombo.findText(dictionary or "")
+            index = found if found >= 0 else 0
+        self.arucoCombo.blockSignals(True)
+        self.arucoCombo.setCurrentIndex(index)
+        self.arucoCombo.blockSignals(False)
 
     def saveSeeds(self):
         os.makedirs(self.stateDir(), exist_ok=True)
@@ -568,11 +616,13 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def options(self):
         label, ckpt = self.loadedModel or (self.modelCombo.currentText, "")
+        target = self.arucoCombo.currentData or None
+        dictionary = engine.marker_dictionary({"marker_target": target, "aruco_dict": self.arucoCombo.currentText})
         return {
             "model": label, "checkpoint": ckpt, "device": self.device(),
             "ordering": self.orderCombo.currentData, "overlap": self.overlapSpin.value,
             "chunk_size": self.chunkSpin.value,
-            "aruco_dict": self.arucoCombo.currentText, "marker_pad": 0.25,
+            "aruco_dict": dictionary, "marker_target": target, "marker_pad": 0.25,
             "save_masked": self.saveMaskedCheck.checked, "jpeg_quality": self.qualitySpin.value,
             "force": self.forceCheck.checked, "state_dir": self.stateDir(),
         }
@@ -586,18 +636,29 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return spec
 
     def setState(self, name, options):
-        """(status text, color, needs run)."""
+        """(status text, color, needs run, only its markers need reading, markers text, markers tooltip)."""
         st = self.sets[name]
-        if not st["seeds"]:
-            return "needs a seed", qt.QColor(255, 225, 225), False
         spec = self.setSpec(name, options)
+        saved, current = engine.markers_state(spec, options)
+        if saved is None:
+            mtext, mtip = "\u2014", ""
+        elif not current:
+            mtext, mtip = "to be read again", ""
+        else:
+            target = saved.get("target") or {}
+            mtext = markerring.summary(saved)
+            mtip = "\n".join(target.get("warnings", []) + ([target["reason"]] if target.get("reason") else []))
+        if not st["seeds"]:
+            return "needs a seed", qt.QColor(255, 225, 225), False, False, mtext, mtip
         done = engine.read_done(spec["out"])
         if done and done.get("signature") == spec["signature"]:
             k = len(self.flaggedOpen(name))
-            if k:
-                return f"done \u00b7 {k} flagged", qt.QColor(255, 240, 200), options["force"]
-            return "done", qt.QColor(215, 245, 215), options["force"]
-        return ("re-run needed" if done else "ready"), qt.QColor(225, 235, 255), True
+            text, color = (f"done \u00b7 {k} flagged", qt.QColor(255, 240, 200)) if k else ("done", qt.QColor(215, 245, 215))
+            if options["force"]:
+                return text, color, True, False, mtext, mtip
+            # the masks are up to date; only the markers may have to be read (again)
+            return text, color, not current, not current, mtext, mtip
+        return ("re-run needed" if done else "ready"), qt.QColor(225, 235, 255), True, False, mtext, mtip
 
     def refreshSetTable(self):
         if not self.sets:
@@ -606,22 +667,33 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.setTable.blockSignals(True)
         self.setTable.setRowCount(len(self.sets))
         self.toRun = []
+        self.markersOnly = set()  # sets of toRun whose masks are up to date
         for r, (name, st) in enumerate(self.sets.items()):
-            status, color, run = self.setState(name, options)
+            status, color, run, markersOnly, markersText, markersTip = self.setState(name, options)
             if run:
                 self.toRun.append(name)
+                if markersOnly:
+                    self.markersOnly.add(name)
             seedNums = ", ".join(str(st["files"].index(fn) + 1) for fn in sorted(st["seeds"])) or "\u2014"
-            for c, text in enumerate([name, str(len(st["files"])), seedNums, status]):
+            for c, text in enumerate([name, str(len(st["files"])), seedNums, status, markersText]):
                 it = qt.QTableWidgetItem(text)
                 it.setBackground(qt.QBrush(color))
+                if c == 4:
+                    it.setToolTip(markersTip)
                 self.setTable.setItem(r, c, it)
             if name == self.curSet:
                 self.setTable.selectRow(r)
         self.setTable.blockSignals(False)
-        n = len(self.toRun)
-        rerun = any(engine.read_done(os.path.join(self.outputDir.directory, s)) for s in self.toRun)
-        self.runButton.text = (f"{'Re-run' if rerun else 'Run'} {n} set{'s' if n != 1 else ''}" if n
-                               else "Nothing to run")
+        toMask = [s for s in self.toRun if s not in self.markersOnly]
+        n, k = len(toMask), len(self.markersOnly)
+        rerun = any(engine.read_done(os.path.join(self.outputDir.directory, s)) for s in toMask)
+        if n:
+            self.runButton.text = (f"{'Re-run' if rerun else 'Run'} {n} set{'s' if n != 1 else ''}"
+                                   + (f", read markers of {k} more" if k else ""))
+        elif k:
+            self.runButton.text = f"Read markers of {k} set{'s' if k != 1 else ''}"
+        else:
+            self.runButton.text = "Nothing to run"
         self.updateControls()
 
     # ------------------------------------------------------------- navigation
@@ -658,7 +730,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if not idx:
                 return
             nxt = [k for k in idx if (k > i if d > 0 else k < i)]
-            i = (min(nxt) if d > 0 else max(nxt)) if nxt else (idx[0] if d > 0 else idx[-1])
+            nxt.sort(reverse=d < 0)  # nearest first
+            i = nxt[min(abs(d), len(nxt)) - 1] if nxt else (idx[0] if d > 0 else idx[-1])
         else:
             i = (i + d) % len(files)
         self.showImage(self.curSet, files[i])
@@ -670,9 +743,14 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # ---------------------------------------------------------------- image
     def detectWorkMarkers(self):
+        """Marker areas of the shown image, found the way a run finds them (same detector, same
+        colour channel once the set's markers have been read)."""
         try:
-            mm, _, n = engine.MarkerMasker(self.arucoCombo.currentText, 0.25).marker_mask(
-                np.asarray(self.work.mean(axis=2), np.uint8))
+            o = self.options()
+            saved = markerring.read_markers(os.path.join(self.outputDir.directory, self.curSet, engine.MARKERS_FILE))
+            channel = saved.get("channel") if saved and saved.get("dictionary") == o["aruco_dict"] else None
+            masker = engine.MarkerMasker(o["aruco_dict"], o["marker_pad"], target=o["marker_target"], channel=channel)
+            mm, _, n = masker.marker_mask(self.work, full_width=self.fullShape[1])
             return mm if n else None
         except Exception as e:
             logging.debug(f"ImageMasking: marker preview failed: {e}")
@@ -742,7 +820,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         image = self.showing == "image" and self.curSet is not None
         model = self.seedPredictor is not None
         self.loadSetsButton.enabled = True
-        self.prevButton.enabled = self.nextButton.enabled = self.frameSpin.enabled = image
+        for w in (self.jumpBackButton, self.prevButton, self.frameSpin, self.nextButton, self.jumpForwardButton):
+            w.enabled = image
         nflag = sum(len(self.flaggedOpen(n)) for n in self.sets) if self.sets else 0
         self.flaggedButton.enabled = nflag > 0 or self.flaggedButton.checked
         self.flaggedButton.text = (f"Show only flagged ({len(self.flaggedOpen(self.curSet))})" if image
@@ -887,15 +966,16 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if unseeded and not slicer.util.confirmOkCancelDisplay(
                 "No seed, skipped: " + ", ".join(unseeded), "Run"):
             return
-        specs = [self.setSpec(n, options) for n in names]
+        markersOnly = set(getattr(self, "markersOnly", ()))
+        specs = [dict(self.setSpec(n, options), markers_only=n in markersOnly) for n in names]
         os.makedirs(self.stateDir(), exist_ok=True)
         self.jobPath = os.path.join(self.stateDir(), "job.json")
         with open(self.jobPath, "w") as f:
             json.dump({"options": dict(options, force=True), "sets": specs}, f, indent=1)
         if os.path.exists(self.jobPath + ".stop"):
             os.remove(self.jobPath + ".stop")
-        self.runInfo = {"total": sum(len(s["files"]) for s in specs), "doneBefore": 0, "cur": None,
-                        "curTotal": 0, "t0": time.time()}
+        self.runInfo = {"total": sum(len(s["files"]) for s in specs if not s["markers_only"]), "doneBefore": 0,
+                        "cur": None, "curTotal": 0, "t0": time.time()}
         self.finishedProcess = None  # safe to release the previous run's process now
         self.stdoutBuffer = ""
         self.process = qt.QProcess()
@@ -903,11 +983,15 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.process.readyReadStandardOutput.connect(self.onWorkerStdout)
         self.process.readyReadStandardError.connect(self.onWorkerStderr)
         self.process.finished.connect(self.onWorkerFinished)
-        self.log(f"Run: {', '.join(names)} ({self.runInfo['total']} images)")
+        toMask = [n for n in names if n not in markersOnly]
+        if toMask:
+            self.log(f"Run: {', '.join(toMask)} ({self.runInfo['total']} images)")
+        if markersOnly:
+            self.log(f"Read markers: {', '.join(n for n in names if n in markersOnly)}")
         self.progressBar.setVisible(True)
         self.progressBar.setRange(0, max(1, self.runInfo["total"]))
         self.progressBar.setValue(0)
-        self.progressBar.setFormat("Loading model ...")
+        self.progressBar.setFormat("Reading markers ...")
         self.stopButton.enabled = True
         self.updateControls()
         self.process.start(sys.executable, [os.path.join(MODULE_DIR, "ImageMaskingLib", "worker.py"), self.jobPath])
@@ -944,6 +1028,22 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         ri = self.runInfo
         if t == "set_start":
             ri["cur"], ri["curTotal"] = ev["set"], ev["images"]
+        elif t == "markers_start":
+            self.progressBar.setFormat(f"Reading markers: {ev['set']} ...")
+        elif t == "markers":
+            # A set without scale markers is normal (a camera level with the turntable sees no
+            # flat marker), so it is reported like any other result; the reason is added only
+            # when the target was seen but cannot be used.
+            self.log(f"{ev['set']}: {ev['summary']}"
+                     + (f" \u2014 {ev['reason']}" if ev.get("reason") and ev.get("seen") else ""))
+            for w in ev.get("warnings", []):
+                self.log(f"    {w}")
+            self.refreshSetTable()
+        elif t == "markers_error":
+            self.log(f"{ev['set']}: markers could not be read: {ev['message']}")
+            logging.error(ev.get("trace", ""))
+        elif t == "log" and str(ev.get("message", "")).startswith("Loading "):
+            self.progressBar.setFormat("Loading model ...")
         elif t == "progress":
             done = ri["doneBefore"] + ev["done"]
             self.progressBar.setValue(done)
@@ -1056,6 +1156,54 @@ class ImageMaskingTest(ScriptedLoadableModuleTest):
     def runTest(self):
         slicer.mrmlScene.Clear()
         self.test_plan_segments()
+        self.test_ring_geometry()
+        self.test_layout_file()
+        self.test_one_scale_set()
+
+    def test_layout_file(self):
+        """gcp_coord.txt: written from a target's layout, removed only when it is outdated."""
+        import tempfile
+        known = {"target": {"layout": {"20": [-26.25, -101.15, 10.0], "0": [0.0, 90.0, 0.0]}}}
+        none = {"target": {"layout": {}}}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, engine.LAYOUT_FILE)
+            self.assertTrue(markerring.write_layout(path, known))
+            with open(path) as f:
+                self.assertEqual(f.read(), "0 0.0000 90.0000 0.0000\n20 -26.2500 -101.1500 10.0000\n")
+            self.assertFalse(markerring.write_layout(path, none, {}))      # not known to be ours: kept
+            self.assertTrue(os.path.isfile(path))
+            self.assertFalse(markerring.write_layout(path, none, known))   # outdated: removed
+            self.assertFalse(os.path.isfile(path))
+
+    def test_one_scale_set(self):
+        """Only one pose may supply ground control points."""
+        import tempfile
+        def markers(status):
+            return {"target": {"status": status, "layout": {} if status == "none" else {"0": [0.0, 90.0, 0.0]}}}
+        with tempfile.TemporaryDirectory() as d:
+            def run(**sets):
+                for name, status in sets.items():
+                    os.makedirs(os.path.join(d, name), exist_ok=True)
+                    markerring.write_markers(os.path.join(d, name, engine.MARKERS_FILE), markers(status))
+                chosen = engine.choose_scale_set(d)
+                return chosen, [n for n in sorted(os.listdir(d)) if os.path.isfile(os.path.join(d, n, engine.LAYOUT_FILE))]
+            self.assertEqual(run(a="none", b="flat_only"), (("b", []), ["b"]))
+            self.assertEqual(run(c="ready", d="ready"), (("c", ["b", "d"]), ["c"]))  # moves to the better set
+
+    def test_ring_geometry(self):
+        """The turntable ring's design as markerring reads it (no photos needed)."""
+        ring = engine.marker_target("turntable_ring")
+        self.assertEqual(len(ring.flat), 16)
+        self.assertEqual(sorted(ring.partner.items()), [(20, 50), (21, 51), (22, 52), (23, 53), (24, 54)])
+        # 12 holes x 2 facings per stick side; a turned stick sits 2 x tang offset (1 mm) further out
+        self.assertEqual({len(s) for s in ring.seats.values()}, {24})
+        normal = next(s for s in ring.seats[20] if s[0] == "O1" and not s[1])
+        turned = next(s for s in ring.seats[20] if s[0] == "O1" and s[1])
+        back = next(s for s in ring.seats[50] if s[0] == "O1" and not s[1])
+        self.assertAlmostEqual(float(np.linalg.norm(normal[2][:2])) + 1.0, float(np.linalg.norm(turned[2][:2])), 1)
+        self.assertAlmostEqual(float(normal[3] @ turned[3]), -1.0, 6)       # turned: the front faces the other way
+        self.assertAlmostEqual(float(np.linalg.norm(normal[2] - back[2])), 2.0, 6)  # two sides, one stick thickness apart
+        self.assertAlmostEqual(markerring._span_deg([0, 90, 180]), 180.0, 6)
 
     def test_plan_segments(self):
         owner, segs = engine.plan_segments(10, [2, 7], loop=False, overlap=1)

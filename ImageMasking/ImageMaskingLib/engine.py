@@ -19,6 +19,10 @@ the mask (<file>_mask.png), so photogrammetry ignores them: markers are usually
 fixed to a turntable or the ground, not to the specimen, and would otherwise be
 reconstructed as loose pieces. Their corner positions are saved per set
 (markers.json), so that the markers of one chosen set can scale the model.
+
+Markers are read for a whole set before it is masked (marker_step, markerring.py):
+with the turntable ring, which stick is in which hole can only be worked out from
+all photos of a set, and problems with the ring then show within seconds.
 """
 
 import hashlib
@@ -31,12 +35,23 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from . import markerring
+
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 ENGINE_VERSION = 3  # bump when outputs or review flags change, so earlier results are re-run
 STATE_DIR = "_imagemasking"  # inside the output folder: seeds, work files
 DONE_FILE = ".imagemasking_done.json"  # per set output folder
 REPORT_FILE = "imagemasking_report.json"  # per set output folder
-MARKERS_FILE = "markers.json"  # per set output folder: decoded ArUco corners per image
+MARKERS_FILE = "markers.json"  # per set output folder: marker corners per image (markerring.py)
+LAYOUT_FILE = "gcp_coord.txt"  # per set output folder: 'id x y z' (mm) of a known target's markers
+
+# Marker targets whose geometry is known (Resources/MarkerTargets/<name>.json): {name: label}.
+# With one of these nothing has to be typed or chosen for scale; a plain dictionary needs a
+# layout file in the ODM module.
+MARKER_TARGETS = {"turntable_ring": "Turntable ring"}
+MARKER_DICTIONARIES = ("DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_4X4_1000",
+                       "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250", "DICT_6X6_50", "DICT_6X6_250",
+                       "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11")
 
 SAM2_URL = "https://dl.fbaipublicfiles.com/segment_anything_2/092824/"
 SAM2_MODELS = {
@@ -121,6 +136,8 @@ def set_signature(set_spec, options):
                     ("model", "ordering", "overlap", "aruco_dict", "marker_pad",
                      "save_masked", "jpeg_quality")},
     }
+    if options.get("marker_target"):  # absent for plain dictionaries, so sets masked before targets existed stay valid
+        payload["options"]["marker_target"] = options["marker_target"]
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -138,69 +155,124 @@ def read_done(set_out_dir):
 # ---------------------------------------------------------------------------
 # ArUco markers
 # ---------------------------------------------------------------------------
-class MarkerMasker:
-    """Finds ArUco markers and the image area they cover (with a margin).
+_rings = {}
 
-    Decoded markers are used, plus rejected candidates that look like markers
-    (similar size to decoded ones, convex, strongly black-and-white): oblique
-    or slightly blurred markers often fail decoding but must still be kept out
-    of the reconstruction. Only decoded markers have an ID, so only they are
-    reported by `detect` for scaling.
+
+def marker_target(name):
+    """The markerring.Ring of a known target, or None for a plain dictionary."""
+    if not name:
+        return None
+    if name not in _rings:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "Resources", "MarkerTargets", name + ".json")
+        _rings[name] = markerring.Ring(path)
+    return _rings[name]
+
+
+def marker_dictionary(options):
+    """The ArUco dictionary the options stand for (a target brings its own)."""
+    ring = marker_target(options.get("marker_target"))
+    return ring.dictionary if ring is not None else options.get("aruco_dict", "DICT_4X4_50")
+
+
+def marker_step(set_spec, options, log=None, progress=None, should_stop=None, workers=8):
+    """Read the markers of one set from its photos and save them (markers.json in the set's
+    output folder). Which set gives the scale is decided afterwards (choose_scale_set). Returns the markerring.scan_set result, or None if stopped. Needs no GPU."""
+    ring = marker_target(options.get("marker_target"))
+    result = markerring.scan_set(set_spec["folder"], set_spec["files"], marker_dictionary(options), ring,
+                                 workers=workers, progress=progress, should_stop=should_stop)
+    if result is None:
+        return None
+    os.makedirs(set_spec["out"], exist_ok=True)
+    path = os.path.join(set_spec["out"], MARKERS_FILE)
+    # a coordinate file of this set's earlier markers no longer holds
+    markerring.write_layout(os.path.join(set_spec["out"], LAYOUT_FILE), None, markerring.read_markers(path))
+    markerring.write_markers(path, result)
+    return result
+
+
+def choose_scale_set(output):
+    """Write gcp_coord.txt for the one set of the output folder that gives the scale, and remove
+    it from the others. Sets of earlier runs count too. Returns (name, [other sets that show
+    the target]) or (None, [])."""
+    sets = {}
+    for name in sorted(os.listdir(output)):
+        markers = markerring.read_markers(os.path.join(output, name, MARKERS_FILE))
+        if markers and (markers.get("target") or {}).get("layout"):
+            sets[name] = markers
+    chosen = markerring.scale_set(sets)
+    for name, markers in sets.items():
+        markerring.write_layout(os.path.join(output, name, LAYOUT_FILE), markers if name == chosen else None, markers)
+    return chosen, [n for n in sets if n != chosen]
+
+
+def markers_state(set_spec, options):
+    """(saved markers.json or None, whether it is up to date) for one set."""
+    saved = markerring.read_markers(os.path.join(set_spec["out"], MARKERS_FILE))
+    if saved is None:
+        return None, False
+    ring = marker_target(options.get("marker_target"))
+    try:
+        wanted = markerring.marker_signature(set_spec["folder"], set_spec["files"], marker_dictionary(options), ring)
+    except OSError:
+        return saved, False
+    return saved, saved.get("signature") == wanted
+
+
+class MarkerMasker:
+    """Markers of ONE image and the image area they cover (with a margin). Used for the seed
+    preview; a run reads the markers of a whole set at once (marker_step) with the same
+    detector, so preview and result agree.
+
+    Plain dictionary: decoded markers, plus undecoded candidates that look like markers
+    (similar size, convex, strongly two-toned): oblique or slightly blurred markers often
+    fail decoding but must still be kept out of the reconstruction.
+    Target (ring): the flat markers that fit the ring, every decoded stick marker, and
+    undecoded candidates where the ring has a flat marker.
     """
 
-    def __init__(self, dictionary="DICT_4X4_50", pad_frac=0.25):
-        import cv2
-        ad = cv2.aruco
-        params = ad.DetectorParameters()
-        params.cornerRefinementMethod = ad.CORNER_REFINE_SUBPIX
-        self.detector = ad.ArucoDetector(ad.getPredefinedDictionary(getattr(ad, dictionary)), params)
-        self.dictionary = dictionary
+    def __init__(self, dictionary="DICT_4X4_50", pad_frac=0.25, target=None, channel=None):
+        self.ring = marker_target(target)
+        self.dictionary = self.ring.dictionary if self.ring is not None else dictionary
         self.pad_frac = pad_frac
+        self.channel = channel
 
-    def detect(self, gray):
-        """({marker id: 4x2 corners}, [all marker quads incl. undecoded]) at the resolution of `gray`."""
-        quads, ids = self._detect(gray)
-        decoded = {i: quads[k] for k, i in enumerate(ids)}  # decoded markers come first in `quads`
-        return decoded, quads
-
-    def _detect(self, gray):
-        import cv2
-        corners, ids, rejected = self.detector.detectMarkers(gray)
-        quads = [c.reshape(4, 2).astype(np.float32) for c in corners]
-        ids = [] if ids is None else [int(i) for i in np.asarray(ids).ravel()]
-        if quads:
-            areas = [cv2.contourArea(q) for q in quads]
-            amin, amax = 0.4 * min(areas), 2.5 * max(areas)
-            for r in rejected:
-                q = r.reshape(4, 2).astype(np.float32)
-                if not (amin <= cv2.contourArea(q) <= amax):
-                    continue
-                if not cv2.isContourConvex(q.astype(np.int32)):
-                    continue
-                x0, y0 = np.floor(q.min(0)).astype(int)
-                x1, y1 = np.ceil(q.max(0)).astype(int)
-                roi = gray[max(y0, 0):y1 + 1, max(x0, 0):x1 + 1]
-                sub = np.zeros(roi.shape, np.uint8)
-                cv2.fillConvexPoly(sub, (q - [max(x0, 0), max(y0, 0)]).astype(np.int32), 1)
-                px = roi[sub > 0]
-                if px.size and (px < 70).mean() > 0.15 and (px > 170).mean() > 0.15:
-                    quads.append(q)
-        return quads, ids
+    def detect(self, image, full_width=None):
+        """({marker id: 4x2 corners}, [all marker quads incl. undecoded]) at the resolution of
+        `image` (RGB or one channel). `full_width` is the width of the photo `image` was
+        reduced from: the search then runs at the size it has in a run."""
+        w = image.shape[1] / float(full_width) if full_width else 1.0
+        scales = tuple(sorted({min(1.0, s / w) for s in markerring.DETECT_SCALES}, reverse=True))
+        channel = self.channel
+        if channel is None and image.ndim == 3:
+            channel = markerring.choose_channel([image], self.dictionary, self.ring, scales)[0]
+        r = markerring.read_photo(image, channel or "gray", self.dictionary, self.ring, scales, refine_corners=False)
+        if self.ring is None:
+            return r["decoded"], r["cut"]
+        decoded = dict(r["flats"])
+        decoded.update({i: q for i, q in r["sticks"]})
+        return decoded, list(r["flats"].values()) + [q for _, q in r["sticks"]] + r["extra"]
 
     def area(self, shape, quads):
         """uint8 mask (1 = marker incl. its white margin) of the given quads."""
-        import cv2
-        mm = np.zeros(shape[:2], np.uint8)
-        for q in quads:
-            c = q.mean(axis=0)
-            grown = c + (q - c) * (1 + 2 * self.pad_frac)  # the white quiet zone is part of the marker
-            cv2.fillConvexPoly(mm, np.round(grown).astype(np.int32), 1)
-        return mm
+        return marker_area(shape, quads, self.pad_frac)
 
-    def marker_mask(self, gray):
-        """uint8 mask (1 = marker incl. margin) at the resolution of `gray`, decoded and total counts."""
-        decoded, quads = self.detect(gray)
-        return self.area(gray.shape, quads), len(decoded), len(quads)
+    def marker_mask(self, image, full_width=None):
+        """uint8 mask (1 = marker incl. margin) at the resolution of `image`, decoded and total counts."""
+        decoded, quads = self.detect(image, full_width)
+        return self.area(image.shape, quads), len(decoded), len(quads)
+
+
+def marker_area(shape, quads, pad_frac=0.25):
+    """uint8 mask (1 = marker incl. its quiet zone) of the given quads."""
+    import cv2
+    mm = np.zeros(shape[:2], np.uint8)
+    for q in quads:
+        q = np.asarray(q, np.float64)
+        c = q.mean(axis=0)
+        grown = c + (q - c) * (1 + 2 * pad_frac)  # the quiet zone is part of the marker
+        cv2.fillConvexPoly(mm, np.round(grown).astype(np.int32), 1)
+    return mm
 
 
 # ---------------------------------------------------------------------------
@@ -437,9 +509,10 @@ def _iou(a, b):
     return float(np.logical_and(a, b).sum() / u) if u else 1.0
 
 
-def run_set(set_spec, options, predictor, device, log, progress, should_stop):
+def run_set(set_spec, options, predictor, device, log, progress, should_stop, markers=None):
     """Mask one set. set_spec: {name, folder, files, seeds:[{file, mask}], out}.
-    Writes <file>_mask.png (+ masked image) per image, a report and a done marker."""
+    Writes <file>_mask.png (+ masked image) per image, a report and a done marker.
+    `markers` is the set's marker_step result; it is made here if not given."""
     import cv2
     from PIL import Image
 
@@ -468,11 +541,16 @@ def run_set(set_spec, options, predictor, device, log, progress, should_stop):
     overlapped = {x for x, c in in_segments.items() if c > 1}
 
     # ---- output writer (threads) ----
-    markers = MarkerMasker(options.get("aruco_dict", "DICT_4X4_50"), options.get("marker_pad", 0.25))
+    if markers is None:
+        markers = marker_step(set_spec, options, should_stop=should_stop)
+        if markers is None:
+            log(f"[{name}] stopped; set left incomplete")
+            return None
+    marker_quads, marker_counts = markers["_cut"], markers["_counts"]
+    pad = options.get("marker_pad", 0.25)
     save_masked = options.get("save_masked", True)
     quality = int(options.get("jpeg_quality", 95))
     stats = {}
-    found = {}  # file -> {marker id: corners}, full resolution
     lock = threading.Lock()
     gate = threading.Semaphore(8)
     pool = ThreadPoolExecutor(max_workers=4)
@@ -487,8 +565,9 @@ def run_set(set_spec, options, predictor, device, log, progress, should_stop):
             pil = Image.open(src)
             exif = pil.info.get("exif")
             rgb = np.asarray(pil.convert("RGB"))
-            decoded, quads = markers.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
-            mm = markers.area(rgb.shape, quads)
+            # markers were read from the whole set beforehand, on this same pixel grid
+            mm = marker_area(rgb.shape, marker_quads.get(f, ()), pad)
+            n_decoded, n_quads = marker_counts.get(f, (0, 0))
             # The mask (what photogrammetry uses) is the specimen only: markers are left out
             # even where they were clicked into a seed. The masked image keeps them visible.
             m = (spec_mask.astype(bool) & (mm == 0)).astype(np.uint8)
@@ -508,9 +587,7 @@ def run_set(set_spec, options, predictor, device, log, progress, should_stop):
                     Image.fromarray(cut).save(os.path.join(out, f), **kw)
             with lock:
                 stats[x].update(area_pct=round(float(m.mean() * 100), 3), pieces=pieces,
-                                markers_decoded=len(decoded), markers_total=len(quads))
-                if decoded:
-                    found[f] = {str(i): np.round(c, 2).tolist() for i, c in sorted(decoded.items())}
+                                markers_decoded=n_decoded, markers_total=n_quads)
                 done[0] += 1
                 progress(done[0], n)
         except Exception as e:  # keep going; report at the end
@@ -593,8 +670,6 @@ def run_set(set_spec, options, predictor, device, log, progress, should_stop):
               "seeds": [s["file"] for _, s in seeds], "flagged": flagged, "errors": errors, "frames": rows}
     with open(os.path.join(out, REPORT_FILE), "w") as f:
         json.dump(report, f, indent=1)
-    with open(os.path.join(out, MARKERS_FILE), "w") as f:
-        json.dump({"dictionary": markers.dictionary, "images": {k: found[k] for k in sorted(found)}}, f)
     if not errors:
         with open(os.path.join(out, DONE_FILE), "w") as f:
             json.dump({"signature": set_spec["signature"], "finished": time.strftime("%Y-%m-%d %H:%M:%S"),

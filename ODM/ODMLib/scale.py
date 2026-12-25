@@ -9,10 +9,16 @@ points (GCPs); those of all other sets are ignored.
 Marker positions come from ImageMasking (markers.json, saved per set while
 masking, from the original photos) or, for folders from other masking modules,
 are detected here on the masked images.
+
+With a known target (the turntable ring), markers.json also holds the target's
+layout in design coordinates and what the set can be used for ('target'), so
+nothing has to be typed or chosen. The code that reads such a target lives in
+ImageMasking (ImageMaskingLib/markerring.py); it is used from there, not copied.
 """
 
 import json
 import os
+import time
 
 PHOTO_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 MARKERS_FILE = "markers.json"  # written by ImageMasking in each set folder
@@ -35,10 +41,14 @@ def skipped(dirname):
     return dirname.startswith(SKIP_PREFIXES)
 
 
-def upload_files(input_folder):
-    """(photos, masks) under input_folder, leaving out skipped folders."""
+def upload_files(input_folder, limit_seconds=None):
+    """(photos, masks) under input_folder, leaving out skipped folders. With `limit_seconds`,
+    raises TimeoutError when the folder is too large to be searched in that time."""
     photos, masks = [], []
+    start = time.monotonic()
     for root, dirs, files in os.walk(input_folder):
+        if limit_seconds is not None and time.monotonic() - start > limit_seconds:
+            raise TimeoutError("this folder is very large; choose the folder with the masked images")
         dirs[:] = sorted(d for d in dirs if not skipped(d))
         for fn in sorted(files):
             if not fn.lower().endswith(PHOTO_EXTENSIONS):
@@ -95,6 +105,112 @@ def saved_detections(set_folder):
     return {fn: {int(i): c for i, c in ids.items()} for fn, ids in data.get("images", {}).items()}
 
 
+def saved_markers(set_folder):
+    """The whole markers.json of a set, or None."""
+    p = os.path.join(set_folder, MARKERS_FILE)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def saved_target(set_folder):
+    """The 'target' block of a set's markers.json (a known target such as the turntable ring
+    was read while masking), or None."""
+    data = saved_markers(set_folder)
+    return (data or {}).get("target") or None
+
+
+def target_layout(target):
+    """{marker id: (x, y, z)} in design coordinates (mm); empty if the set cannot give scale."""
+    return {int(i): tuple(float(v) for v in p) for i, p in (target.get("layout") or {}).items()}
+
+
+def target_sticks(target):
+    """How many sticks of the target were identified in the set."""
+    return len({s.get("stick", s["id"]) for s in target.get("sticks", [])})
+
+
+def scale_set(targets):
+    """The ONE set that gives the scale, of {set name: target block or None}, or None: the first
+    by name that is ready, else the first that gives scale without a height check. The same rule
+    as ImageMasking's markerring.scale_set, which writes gcp_coord.txt for that set."""
+    for status in ("ready", "flat_only"):
+        for name in sorted(targets):
+            target = targets[name] or {}
+            if target.get("status") == status and target.get("layout"):
+                return name
+    return None
+
+
+def target_text(target):
+    """What a set's target can do, for a set list."""
+    if target.get("status") == "none":
+        return "no scale markers"
+    n = target_sticks(target)
+    if n == 0:
+        return "ring, no usable sticks"
+    text = f"ring, {n} stick{'s' if n != 1 else ''}"
+    return text if target.get("status") == "ready" else text + " (too few to check height)"
+
+
+def markerring():
+    """ImageMasking's markerring module, or None if it cannot be loaded. In an installed
+    extension both modules' libraries sit side by side; in a source tree ImageMasking/ is next
+    to ODM/."""
+    import importlib
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    for extra in (None, os.path.dirname(here), os.path.join(os.path.dirname(os.path.dirname(here)), "ImageMasking")):
+        if extra and extra not in sys.path and os.path.isdir(os.path.join(extra, "ImageMaskingLib")):
+            sys.path.append(extra)
+        try:
+            return importlib.import_module("ImageMaskingLib.markerring")
+        except ImportError:
+            continue
+    return None
+
+
+def known_targets(module):
+    """[target file] of the targets ImageMasking knows (Resources/MarkerTargets/*.json)."""
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(module.__file__))), "Resources", "MarkerTargets")
+    if not os.path.isdir(folder):
+        return []
+    return [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.lower().endswith(".json")]
+
+
+def find_target(set_folder, progress=None, should_stop=None, workers=8):
+    """Look for a known target in a set that was not masked with ImageMasking.
+
+    Returns the markers of the set (as in markers.json, saved there as well) when a target is
+    found that can give scale; False when none is; None when stopped or when the photos cannot
+    be searched (OpenCV with ArUco support missing)."""
+    module = markerring()
+    if module is None:
+        return False
+    try:
+        import cv2
+        cv2.aruco.ArucoDetector  # noqa: B018
+    except (ImportError, AttributeError):
+        return False
+    files = photos_in(set_folder)
+    for path in known_targets(module):
+        result = module.scan_set(set_folder, files, None, module.Ring(path), workers=workers,
+                                 progress=progress, should_stop=should_stop)
+        if result is None:
+            return None
+        if result["target"]["status"] != "none":
+            try:
+                module.write_markers(os.path.join(set_folder, MARKERS_FILE), result)
+            except OSError:
+                pass
+            return {k: v for k, v in result.items() if not k.startswith("_")}
+    return False
+
+
 def detect(set_folder, dictionary=DEFAULT_DICTIONARY, progress=None):
     """Detect markers on the photos of a set (for folders not masked by ImageMasking)."""
     import cv2
@@ -149,11 +265,25 @@ def summary(rows, min_photos=3):
     return usable, len({r[5] for r in rows}), counts
 
 
-def write_gcp(path, rows, epsg=3857):
+# Where the marker layout is put on the map. ODM takes GCP coordinates as map coordinates and
+# turns them back into distances on the ground, so the map projection's local scale ends up in
+# the model: with 'EPSG:3857' around the origin, models came out 0.34% too small. In UTM zone
+# 31N the scale is exactly 1 at this easting, and this close to the equator north is up.
+_TRUE_SCALE_HEADER = "WGS84 UTM 31N"
+_TRUE_SCALE_EASTING, _TRUE_SCALE_NORTHING = 679754.0, 10000.0
+
+
+def write_gcp(path, rows):
     """ODM GCP file. Marker coordinates are given in the layout's units (normally mm); ODM
-    reads them as a projected coordinate system, so the model comes out in those units."""
+    reads them as metres on a map, so the model comes out in those units. The layout is moved
+    (not scaled or turned) to the place described above; the model's origin is arbitrary anyway."""
+    xs = [r[0] for r in rows]
+    ys = [r[1] for r in rows]
+    cx = round((min(xs) + max(xs)) / 2.0)
+    cy = round((min(ys) + max(ys)) / 2.0)
     with open(path, "w") as f:
-        f.write(f"EPSG:{epsg}\n")
+        f.write(_TRUE_SCALE_HEADER + "\n")
         for x, y, z, px, py, fn, mid in rows:
-            f.write(f"{x} {y} {z} {px:.2f} {py:.2f} {fn} {mid}\n")
+            f.write(f"{x - cx + _TRUE_SCALE_EASTING!r} {y - cy + _TRUE_SCALE_NORTHING!r} {z} "
+                    f"{px:.2f} {py:.2f} {fn} {mid}\n")
     return path
