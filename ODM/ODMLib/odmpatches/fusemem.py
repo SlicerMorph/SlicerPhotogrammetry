@@ -333,6 +333,7 @@ def split_component(c, H, adj, budget, cost):
 
 # ---------------------------------------------------------------- depth maps cropped to the rectangle that holds depth
 MARGIN = 16
+CROP_WORTH_SHARE = 0.80      # depth maps are cut for the merge only when that leaves less than this share of their pixels
 
 
 def dmap_read_header(f):
@@ -629,7 +630,17 @@ def fuse(densify, scene, depthmaps, out, fuse_opts, tool_opts, want_ply=False, n
         if r != 0: raise RuntimeError('DensifyPointCloud exited with code %s' % r)
     records = os.environ.get('ODM_FUSE_RECORDS', '').strip() or neighbour_records(neighbour_pass, densify, scene, wd, tool_opts)   # ODM_FUSE_RECORDS: for tests
     src_scene, src_maps, opts, tools, cropdir = scene, depthmaps, list(fuse_opts), list(tool_opts), None
+    worth = True
     if os.environ.get('ODM_FUSE_CROP', '1').strip() != '0':
+        # Photos already cut to the object (objectcrop.py) leave little to cut from their depth maps, and the cut
+        # copies are a second set on disk while the groups are merged (measured, 720 photos already cut: 87% of the
+        # pixels kept, 30 GB of copies). Below a fifth saved they are not made.
+        try:
+            e = estimate(depthmaps); worth = e['share_cropped'] < CROP_WORTH_SHARE
+            if not worth: log('depth maps are not cut again: the rectangle that holds depth is %.0f%% of what is stored' % (100 * e['share_cropped']))
+        except Exception:
+            worth = True
+    if worth and os.environ.get('ODM_FUSE_CROP', '1').strip() != '0':
         cropdir = os.path.join(wd, 'fusion_crop')
         try:
             if os.path.isdir(cropdir): shutil.rmtree(cropdir)
@@ -715,12 +726,15 @@ def ply_faces(path):
     return 0
 
 
-def texture_threads(max_concurrency, model, photos):
-    """Largest texrecon thread count that keeps texturing inside the budget (ODM_TEXTURE_MEMORY_GB, default 80% of the limit)."""
+def texture_threads(max_concurrency, model, photos, undistorted_max=None):
+    """Largest texrecon thread count that keeps texturing inside the budget (ODM_TEXTURE_MEMORY_GB, default 80% of the limit).
+    undistorted_max: longer side of the undistorted photos, which are what texrecon loads (ODM may have written them
+    smaller than the cameras' size)."""
     try:
         if not enabled(): return max_concurrency
         v = os.environ.get('ODM_TEXTURE_MEMORY_GB', '').strip(); budget = float(v) if v else 0.80 * memory_limit_gb()
-        faces = ply_faces(model); n = len(photos); mp = max(p.width * p.height for p in photos) / 1e6
+        faces = ply_faces(model); n = len(photos)
+        mp = max(p.width * p.height * min(1.0, float(undistorted_max) / max(p.width, p.height)) ** 2 if undistorted_max else p.width * p.height for p in photos) / 1e6
         base = TEX_FIXED_GB + TEX_BYTES_PER_FACE_PHOTO * faces * n / 2**30; per = TEX_GB_PER_THREAD_PER_MEGAPIXEL * mp
         t = int(max(1, min(int(max_concurrency), (budget - base) // per)))
         log('texturing: %d faces x %d photos need about %.0f GB plus %.2f GB per thread; budget %.0f GB -> %d thread(s) of %s'

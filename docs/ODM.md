@@ -67,8 +67,10 @@ ODM is made for aerial surveys. A node started with **Launch NodeODM** runs it w
 
 - **Camera placement.** Only features inside the masks are used. Photo sets are placed as blocks and joined on all the points they share; a mirror-image placement is detected and corrected; a task in which the specimen was placed twice, or cameras contradict what they see, stops with a message instead of returning a wrong model. The console log ends with a short list of these checks.
 - **Speed.** Photo pairs are matched and photos undistorted in worker processes, and fewer global adjustments are made while photos are added.
-- **Memory.** The dense stage and texturing stay inside the memory the container may use. **Expected memory** on the panel shows the peak the task is expected to reach, worked out from the number and size of the photos and the masks, next to the memory the node has installed and free. If the task is expected to need more than is free, or more than 90% of what is installed, the module asks before sending it and says which `max-concurrency` would fit. **Expected disk space** shows the space the task needs while it runs and, for a node on this computer, how much is free where the node keeps its tasks; if it does not fit, the module asks before sending and says which `pc-quality` would fit.
+- **Memory.** The dense stage and texturing stay inside the memory the container may use. **Expected memory** on the panel shows the peak the task is expected to reach, worked out from the number and size of the photos and the masks, next to the memory the node has free (the tooltip names the step that reaches it). If the task is expected to need more than is free, or more than 90% of what is installed, the module asks before sending it and says which `max-concurrency` would fit. **Expected disk space** shows the space the task needs while it runs and, for a node on this computer, how much is free where the node keeps its tasks; if it does not fit, the module asks before sending and says what would make it fit.
+- **Limits for large datasets.** With **Use memory and disk more efficiently for large datasets** ticked, a task is kept inside a memory limit and a disk limit (see [Large datasets on a small node](#large-datasets-on-a-small-node) below).
 - **Graphics card.** A running container can lose its card when the computer's services are reloaded, for example by a software update; ODM then works on the processor without saying so. The launched node keeps its card across such reloads, ODM checks that the card really works and says so in the log when it does not, and the module asks before sending a task to a node on this computer that has lost its card.
+- **Photo size.** The photos are always used at their own size. ODM otherwise shrinks them by a rule made for aerial surveys (`ignore-gsd` off), which around a specimen can halve them for no reason; the option is therefore fixed and no longer on the panel.
 - **Disk.** Depth maps are made only for the rectangle of each photo that holds the masked specimen, not for the whole frame. In tests this cut the working space of a 576-photo session from 102 GB to 12 GB and its time from 39 to 23 minutes, with the same model. Photos without a mask are used whole.
 - **Mesh.** The mesh cell is set from the size of a depth-map pixel on the specimen, so the mesh is as fine as the photos support and no finer; `mesh-size` is only an upper limit.
 
@@ -88,6 +90,27 @@ What a session needs depends on the number of photos and on how much of the fram
 | Larger skull, 18-24 MP | 720 | about 22% of the frame | 98 min | 86 GB | 90 GB |
 
 The working storage is freed when the task ends; only the model is kept. The **Expected memory** and **Expected disk space** lines on the panel give the figures for your own photos before a task is sent, and the module asks first when they do not fit the node.
+
+#### Large datasets on a small node
+
+A session that needs more memory or storage than the node has does not have to be cut down by hand. Tick **Use memory and disk more efficiently for large datasets** and the task is kept inside two limits:
+
+- **Memory limit** and **Disk limit** are offered from the node (90% of its memory, and 90% of the free space where it keeps its tasks) and can be changed, for example to leave room for other programs and files. On a computer with plenty of both, the limits are never reached and nothing changes.
+- **Changed to fit** lists, for your photos and before the task is sent, every setting the limits change, each with its default (for example `Depth maps: 75% size, mesh: 56% of the polygons (default 100%)`). Photos that fit as they are show `Nothing.`
+- Texture is given up before geometry. When texturing would not fit the memory limit, the texture is made from fewer of the photos, spread evenly around the specimen; the mesh is not affected. Only when that is not enough, or when the disk limit is reached, are the depth maps made smaller, by the smallest factor that fits (never below half size); the smallest detail of the mesh grows by the same factor.
+- The task does not take longer: a smaller depth map is quicker to make.
+
+Measured on a g3.xl instance with the 720-photo session of the table above (without limits: 86 GB of memory, 90 GB of storage, 98 min):
+
+| Memory limit | Disk limit | What the task did | Memory | Storage | Time | Mesh against the one without limits |
+|---|---|---|---|---|---|---|
+| 103 GB | 88 GB (as offered on this instance) | depth maps at 98% | 85 GB | 80 GB | 97 min | 0.006 mm (median) |
+| 60 GB | 60 GB | depth maps at 80%, texture from 656 of 720 photos | 52 GB | 56 GB | 73 min | 0.010 mm |
+| 50 GB | 45 GB | depth maps at 68%, texture from 687 photos | 43 GB | 42 GB | about 75 min | 0.013 mm |
+
+Two runs of the same task without limits differ by 0.008 mm, so the first two rows are at the level of run-to-run noise. Lowering `pc-quality` from ultra to high also makes this session fit (33 GB, 27 GB, 50 min), but it halves the depth maps whether that is needed or not: that mesh is 0.025 mm from the one without limits and visibly smoother.
+
+The limits work on a node started with **Launch NodeODM**; the module says so before sending a task with limits to any other node. Feature detection is not reduced by the memory limit (it needs about 1 GB per thread, 35 GB at most); a lower `max-concurrency` lowers it.
 
 ### Stopping the NodeODM Container
 
@@ -145,7 +168,6 @@ The **Launch WebODM Task** section provides options for configuring your reconst
 
 ### Reconstruction Parameters
 A list of advanced parameters is available, each with a **tooltip** for detailed explanation. The preselected values are those the launched node was measured with (15 mountain beaver skulls of 320-576 photos, and a primate skull of 720 photos from two cameras and two specimen poses in a single task); each tooltip also gives ODM's own default:
-- **ignore-gsd**: Ignore Ground Sample Distance calculations
 - **matcher-neighbors**: Number of nearby images to match
 - **mesh-octree-depth**: Detail level of the mesh
 - **mesh-size**: Maximum number of triangles in the mesh
@@ -161,6 +183,7 @@ A list of advanced parameters is available, each with a **tooltip** for detailed
 ### Additional Settings
 - **max-concurrency**: Threads and worker processes the task may use. Defaults to the number of processor cores of this computer, and is lowered to the node's own count when the task is sent. Fewer threads need less memory and take longer.
 - **Dataset name**: A friendly label for your reconstruction
+- **Use memory and disk more efficiently for large datasets**: Off by default. Ticked, the task is kept inside the **Memory limit** and **Disk limit** shown below it, and **Changed to fit** lists the settings that changes for your photos. See [Large datasets on a small node](#large-datasets-on-a-small-node).
 
 ### Running the Task
 

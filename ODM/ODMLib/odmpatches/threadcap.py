@@ -34,16 +34,20 @@ def dense_cap(n_photos, megapixels, limit_gb):
     base = max(BASE_MIN, BASE_PER_PHOTO_MP * n_photos * megapixels)
     return max(FLOOR, int((SHARE * limit_gb - base) / (DENSE_PER_MP_THREAD * megapixels))), base
 
-def dense_threads(max_concurrency, photos, log=None):
-    """Thread count for ODM's depth-map call."""
+def dense_threads(max_concurrency, photos, log=None, level=1):
+    """Thread count for ODM's depth-map call. photos: the sizes OpenMVS is given; level: how many times it halves
+    them for the depth maps. The rule was measured at level 1 (pc-quality ultra on photos undistorted at full size)
+    and its megapixels are those of such photos, so 4 x the depth-map megapixels are counted: photos that ODM
+    undistorted at half size and that are used at level 0 hold the same depth maps as full photos at level 1."""
     try:
         t = int(max_concurrency); v = os.environ.get('ODM_DENSE_THREADS', '').strip()
         if v == '0': return t
         if v: return max(1, min(t, int(v)))
-        n = len(photos); mp = sum(p.width * p.height for p in photos) / 1e6 / max(n, 1)
+        n = len(photos); given = sum(p.width * p.height for p in photos) / 1e6 / max(n, 1); mp = given * 4.0 ** (1 - int(level))
         v = os.environ.get('ODM_DENSE_MEMORY_GB', '').strip(); lim = float(v) / SHARE if v else memory_limit_gb()
         cap, base = dense_cap(n, mp, lim); use = max(1, min(t, cap))
-        if log: log.ODM_INFO('Thread cap: depth-map call with %d photos of %.0f megapixels needs about %.0f GB plus %.2f GB per thread; %.0f%% of %.0f GB -> %d thread(s) of %d' % (n, mp, base, DENSE_PER_MP_THREAD * mp, 100 * SHARE, lim, use, t))
+        if log: log.ODM_INFO('Thread cap: depth-map call with %d photos of %.0f megapixels needs about %.0f GB plus %.2f GB per thread; %.0f%% of %.0f GB -> %d thread(s) of %d%s' % (
+            n, mp, base, DENSE_PER_MP_THREAD * mp, 100 * SHARE, lim, use, t, '' if int(level) == 1 else ' (the photos are given at %.1f megapixels and halved %d time(s) for the depth maps; counted as full-size photos halved once)' % (given, int(level))))
         return use
     except Exception as e:
         if log: log.ODM_WARNING('Thread cap: not applied (%s)' % e)

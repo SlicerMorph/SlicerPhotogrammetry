@@ -17,6 +17,17 @@ than 30% of theirs are counted.
 Test 3, photos left out. Photos that are not in the main placement (not placed, or placed in a separate partial
 placement) are counted: a model built from part of the photos, or from partial placements glued together, is stopped.
 
+Test 5, single photos that contradict the placement. Two measures per camera, both against what the OTHER cameras fix:
+  * of the points it sees that two or more other cameras agree on, the share it agrees with (a sound placement: 0.83
+    or more for every one of 39,740 cameras in 381 real placements, median 0.98);
+  * the share of the placement's points that fall inside the photo's own mask (0.95 or more for all 39,772, median
+    1.00; needs masks).
+  A camera is contradicted when it agrees with under half of the first (the block join's own rule for a sound
+  resection), or when under 90% of the specimen's points fall inside its mask. The seven grossly misplaced cameras of
+  those placements (2 to 5 skull sizes off) read 0.35-0.84 and 0.45-0.75. Cameras off by 5-18% of the skull size read
+  like sound ones on both and are NOT found. The block join places such cameras again or takes them out
+  (blockjoin.settle_contradicted); here they are counted and named.
+
 Test 4, weak joins (warning only). OpenSfM adds photos one at a time; a photo is accepted when as few as 10 of the
 points it shares with the placement agree. When the first photo of a re-posed set comes in on a minority of its
 candidates, the whole set behind it hangs on that one photo. Such photos are counted from OpenSfM's own report.
@@ -35,6 +46,9 @@ MIN_ROT, MIN_SHIFT = 20.0, 0.10   # ... moved by at least 20 degrees or 10% of t
 CAM_DROP = 0.30        # a camera is "misplaced" when it drops more than this share of its observations
 MAX_BAD_CAMS = 0.01    # stop when 1% of the cameras or more (at least 3) are misplaced
 MIN_PLACED = 0.90      # stop when the main placement holds less than 90% of the photos
+AGREE_MIN = 0.50       # a camera must agree with at least half of the points it sees that other cameras agree on ...
+SUPPORT_MIN = 30       # ... judged when there are at least this many such points (3 x OpenSfM's minimum for a resection)
+MASK_MIN = 0.90        # ... and at least this share of the placement's points must fall inside its own mask
 
 
 def kabsch(A, B):
@@ -192,6 +206,55 @@ def analyse(rec, tm, masks):
     return out
 
 
+def camera_checks(rec, tm, masks, sample=4000, threads=8):
+    """Per camera: {'seen', 'agree', 'supported', 'agree_supported', 'in_mask'} (see Test 5). `masks`: {photo: file}."""
+    import cv2
+    from concurrent.futures import ThreadPoolExecutor
+    ids = list(rec.points.keys()); idx = {t: i for i, t in enumerate(ids)}
+    if not ids: return {}
+    X = np.array([rec.points[t].coordinates for t in ids]); cams = sorted(rec.shots)
+    obs, agr = {}, {}; nag = np.zeros(len(ids), np.int32)
+    for c in cams:
+        ob = tm.get_shot_observations(c); tt = [t for t in ob if t in idx]
+        ii = np.array([idx[t] for t in tt], int); p = np.array([ob[t].point for t in tt]).reshape(-1, 2)
+        e = np.linalg.norm(rec.shots[c].project_many(X[ii]) - p, axis=1) if len(ii) else np.zeros(0)
+        obs[c] = ii; agr[c] = e < THR; np.add.at(nag, ii[agr[c]], 1)
+    Xs = X[::max(1, len(X) // sample)]
+
+    def in_mask(c):
+        f = masks.get(c)
+        if not f or not os.path.isfile(f): return None
+        m = cv2.imread(f, cv2.IMREAD_REDUCED_GRAYSCALE_4)
+        if m is None or m.max() == 0: return None
+        h, w = m.shape; s = max(w, h); k = max(3, int(round(THR * s)) | 1)          # the reprojection threshold as a margin
+        m = cv2.dilate(m, np.ones((k, k), np.uint8)); shot = rec.shots[c]
+        Y = shot.pose.transform_many(Xs); p = shot.project_many(Xs)
+        x = np.round(p[:, 0] * s + w / 2 - 0.5).astype(int); y = np.round(p[:, 1] * s + h / 2 - 0.5).astype(int)
+        ok = (Y[:, 2] > 0) & (x >= 0) & (x < w) & (y >= 0) & (y < h); ins = np.zeros(len(Xs), bool); ins[ok] = m[y[ok], x[ok]] > m.max() / 2.0
+        return float(ins.mean())
+
+    with ThreadPoolExecutor(max(1, threads)) as ex: inside = dict(zip(cams, ex.map(in_mask, cams)))
+    out = {}
+    for c in cams:
+        sup = (nag[obs[c]] - agr[c]) >= 2                              # points two or more OTHER cameras agree on
+        out[c] = dict(seen=int(len(obs[c])), agree=float(agr[c].mean()) if len(obs[c]) else None, supported=int(sup.sum()),
+                      agree_supported=float(agr[c][sup].mean()) if sup.any() else None, in_mask=inside[c])
+    return out
+
+
+def contradicted(checks):
+    """{photo: why} for the cameras whose own observations or own mask contradict the placement."""
+    out = {}
+    for c, v in checks.items():
+        why = []
+        if v["supported"] >= SUPPORT_MIN and v["agree_supported"] is not None and v["agree_supported"] < AGREE_MIN:
+            why.append("agrees with %.0f%% of the %d points it sees that other cameras agree on" % (100 * v["agree_supported"], v["supported"]))
+        if v["in_mask"] is not None and v["in_mask"] < MASK_MIN:
+            why.append("%.0f%% of the specimen's points fall inside its mask" % (100 * v["in_mask"]))
+        if why: out[c] = "; ".join(why)
+    return out
+
+
 def weak_joins(path):
     """Photos added to a placement with under 50 agreeing points or with under half of their candidate points agreeing
     (from <opensfm>/reports/reconstruction.json). Returns None when the report has no such data."""
@@ -222,6 +285,11 @@ def main(path):
     tm = d.load_tracks_manager()
     masks = mask_files(path)
     res = [analyse(r, tm, masks) for r in recs if len(r.shots) >= 10]
+    odd = {}
+    try:
+        if recs and len(recs[0].shots) >= 10: odd = contradicted(camera_checks(recs[0], tm, masks))
+    except Exception as e:
+        print("[pose guard] the single-camera test could not be made (%s)" % e)
     stop = False
     try:
         n_photos = len(d.images())
@@ -239,6 +307,15 @@ def main(path):
     if placed_main < MIN_PLACED * n_photos:
         print("[pose guard] Only %d of %d photos are in the main placement. The photo sets were not joined into one model (too few features shared between them)." % (placed_main, n_photos))
         stop = True
+    try:                                   # what the block join did about such photos
+        bj = (json.load(open(os.path.join(path, "reports", "reconstruction.json"))).get("block_join") or {}).get("contradicted") or []
+    except Exception:
+        bj = []
+    out = [b["photo"] for b in bj if b.get("outcome") == "taken out"]; again = [b["photo"] for b in bj if b.get("outcome") == "placed again"]
+    if again: print("[pose guard] %d photo(s) contradicted the finished placement and were placed again from the points the other cameras agree on: %s" % (len(again), ", ".join(again)))
+    if out: print("[pose guard] %d photo(s) contradicted the finished placement, could not be placed soundly and are NOT in it (the model is built without them): %s" % (len(out), ", ".join(out)))
+    if odd: print("[pose guard] WARNING: %d photo(s) in the placement contradict it: %s" % (len(odd), "; ".join("%s (%s)" % (c, w) for c, w in sorted(odd.items())[:10])))
+    summary["contradicted_in_placement"] = odd; summary["contradicted_handled"] = bj
     for k, r in enumerate(res):
         print("[pose guard] placement %d (%d cameras): %d spots, %.1f%% of observations dropped, %d double spots, %d cameras drop over 30%% of theirs (worst %.0f%%) -> %s"
               % (k, r["cameras"], r["points"], 100 * r["dropped_share"], r["double_spots"], r["cameras_over_30pct_dropped"], 100 * r["worst_camera_dropped_share"], r["verdict"]))

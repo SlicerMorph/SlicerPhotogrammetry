@@ -12,6 +12,8 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}Lib/odmpatches/extraconfig_patch.py
   ${MODULE_NAME}Lib/odmpatches/facebudget_patch.py
   ${MODULE_NAME}Lib/odmpatches/featuremask_patch.py
+  ${MODULE_NAME}Lib/odmpatches/fitbudget.py
+  ${MODULE_NAME}Lib/odmpatches/fitbudget_patch.py
   ${MODULE_NAME}Lib/odmpatches/fusemem.py
   ${MODULE_NAME}Lib/odmpatches/fusemem_patch.py
   ${MODULE_NAME}Lib/odmpatches/gpucheck_patch.py
@@ -30,10 +32,12 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}Lib/odmpatches/poseguard.py
   ${MODULE_NAME}Lib/odmpatches/poseguard_patch.py
   ${MODULE_NAME}Lib/odmpatches/savematches_patch.py
+  ${MODULE_NAME}Lib/odmpatches/taskoptions_patch.py
   ${MODULE_NAME}Lib/odmpatches/threadcap.py
   ${MODULE_NAME}Lib/odmpatches/undistortcap_patch.py
   ${MODULE_NAME}Lib/odmpatches/undistortproc_patch.py
   ${MODULE_NAME}Lib/scale.py
+  ${MODULE_NAME}Lib/estimatejob.py
   ${MODULE_NAME}Lib/memory.py
   ${MODULE_NAME}Lib/scalecheck.py
   )

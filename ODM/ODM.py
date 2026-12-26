@@ -13,7 +13,7 @@ import slicer
 import subprocess
 import json
 from slicer.ScriptedLoadableModule import *
-from ODMLib import memory, pipeline, scale, scalecheck
+from ODMLib import estimatejob, memory, pipeline, scale, scalecheck
 
 
 class ODM(ScriptedLoadableModule):
@@ -85,7 +85,6 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         
         # WebODM parameter levels
         self.factorLevels = {
-            "ignore-gsd": [False, True],
             "matcher-neighbors": [16, 0, 8, 10, 12, 24],
             "mesh-octree-depth": [12, 13, 14],
             "mesh-size": [300000, 500000, 750000, 1000000, 3000000],
@@ -119,6 +118,14 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.expectedMemoryLabel = None
         self.expectedDiskLabel = None
         self.memoryEstimateTimer = None
+        # Limits for large datasets (off unless ticked); a limit follows the node until the user sets it.
+        self.efficientCheckBox = None
+        self.limitsWidget = None
+        self.memoryLimitSpinBox = None
+        self.diskLimitSpinBox = None
+        self.fitRowLabel = None
+        self.fitLabel = None
+        self._limitsEdited = {"memory": False, "disk": False}
         # Set once the user types their own dataset name; stops it tracking the folder.
         self._datasetNameEdited = False
         
@@ -244,10 +251,6 @@ class ODMWidget(ScriptedLoadableModuleWidget):
 
         # WebODM parameter tooltips
         parameterTooltips = {
-            "ignore-gsd": (
-                "Ignore Ground Sampling Distance (GSD). A memory/processor-hungry setting if true.\n"
-                "Ordinarily, GSD caps maximum resolution. Use with caution.\nODM default: False"
-            ),
             "matcher-neighbors": (
                 "Perform image matching with the nearest images based on GPS exif data.\n"
                 "Set to 0 to match by triangulation.\nODM default: 0"
@@ -341,6 +344,39 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         )
         webodmTaskFormLayout.addRow("name:", self.datasetNameLineEdit)
 
+        # Limits for large datasets. Off by default: a task then uses what it needs. Ticked, the task is
+        # given a memory and a disk limit and gives up texture detail first, then as little geometry as
+        # needed (ODMLib/odmpatches/fitbudget.py). The limits are offered from the node and can be changed.
+        self.efficientCheckBox = qt.QCheckBox(memory.SWITCH)
+        self.efficientCheckBox.setToolTip(
+            "The task is kept inside the two limits below.\n"
+            "Photos that fit as they are lose nothing. Otherwise the texture is made from fewer of the\n"
+            "photos first, and then the depth maps are made a little smaller, by no more than needed."
+        )
+        webodmTaskFormLayout.addRow(self.efficientCheckBox)
+        self.limitsWidget = qt.QWidget()
+        limitsLayout = qt.QHBoxLayout(self.limitsWidget)
+        limitsLayout.setContentsMargins(0, 0, 0, 0)
+        self.memoryLimitSpinBox = qt.QSpinBox()
+        self.diskLimitSpinBox = qt.QSpinBox()
+        for label, spinBox, most, offered in (
+                ("Memory limit:", self.memoryLimitSpinBox, 4096, "90% of the memory the node has"),
+                ("Disk limit:", self.diskLimitSpinBox, 100000, "90% of the free space where the node keeps its tasks")):
+            spinBox.setRange(0, most)
+            spinBox.setSuffix(" GB")
+            spinBox.setSpecialValueText("no limit")
+            spinBox.setToolTip(f"Offered: {offered}.\nLower it to leave more room for other programs and files.")
+            limitsLayout.addWidget(qt.QLabel(label))
+            limitsLayout.addWidget(spinBox)
+        limitsLayout.addStretch(1)
+        webodmTaskFormLayout.addRow(self.limitsWidget)
+        self.fitRowLabel = qt.QLabel("Changed to fit:")
+        self.fitLabel = qt.QLabel("")
+        self.fitLabel.setWordWrap(True)
+        webodmTaskFormLayout.addRow(self.fitRowLabel, self.fitLabel)
+        for limitWidget in (self.limitsWidget, self.fitRowLabel, self.fitLabel):
+            limitWidget.setVisible(False)
+
         # Memory the task is expected to need, against what the node has; follows the folder,
         # the node and the parameters above.
         self.expectedMemoryLabel = qt.QLabel("")
@@ -430,6 +466,9 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.inputFolderSelector.connect('directoryChanged(QString)', self.onInputFolderChanged)
         self.datasetNameLineEdit.connect('textEdited(QString)', self.onDatasetNameEdited)
         self.maxConcurrencySpinBox.connect('valueChanged(int)', self.scheduleMemoryEstimate)
+        self.efficientCheckBox.connect('toggled(bool)', self.onEfficientToggled)
+        self.memoryLimitSpinBox.connect('valueChanged(int)', lambda unusedValue: self.onLimitEdited("memory"))
+        self.diskLimitSpinBox.connect('valueChanged(int)', lambda unusedValue: self.onLimitEdited("disk"))
         for factorName in ("pc-quality", "mesh-size"):
             self.factorComboBoxes[factorName].connect('currentIndexChanged(int)', self.scheduleMemoryEstimate)
         # self.saveTaskButton.connect('clicked(bool)', self.onSaveTaskClicked)
@@ -546,7 +585,8 @@ class ODMWidget(ScriptedLoadableModuleWidget):
     def onInputFolderChanged(self, folder):
         """Track the images folder, unless the user has named the dataset themselves."""
         self._imagesFolderChosen = True
-        self.inputFolderSelector.text = ""  # show the folder itself
+        # Show the folder itself. (An empty text would not do it: the button then shows nothing.)
+        self.inputFolderSelector.text = folder
         self._scaleSetChosen = False  # another folder: its own best set is preselected
         self.refreshScaleSets()
         self.scheduleMemoryEstimate()
@@ -572,41 +612,72 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         if getattr(self, "memoryEstimateTimer", None):
             self.memoryEstimateTimer.start()
 
+    def onEfficientToggled(self, on):
+        for limitWidget in (self.limitsWidget, self.fitRowLabel, self.fitLabel):
+            limitWidget.setVisible(on)
+        self.scheduleMemoryEstimate()
+
+    def onLimitEdited(self, which):
+        """The user set a limit: it no longer follows the node (our own updates block this signal)."""
+        self._limitsEdited[which] = True
+        self.scheduleMemoryEstimate()
+
+    def limitsRequest(self):
+        """None while the switch is off; otherwise the two limits in GB, None for one the user has not set
+        (it is then taken from the node, see resolveLimits)."""
+        if not self.efficientCheckBox.checked:
+            return None
+        return {"memory": self.memoryLimitSpinBox.value if self._limitsEdited["memory"] else None,
+                "disk": self.diskLimitSpinBox.value if self._limitsEdited["disk"] else None}
+
+    @staticmethod
+    def resolveLimits(request, installedGb, diskFreeGb):
+        """(disk GB, memory GB) for limitsRequest(): the user's value, else what the node offers; 0 = no limit."""
+        offeredMemory, offeredDisk = memory.limits_for_node(installedGb, diskFreeGb)
+        return (request["disk"] if request["disk"] is not None else offeredDisk,
+                request["memory"] if request["memory"] is not None else offeredMemory)
+
     def photoSurvey(self, folder):
         """Photo count, size and object share of the folder (memory.survey), kept until the files change."""
         if not folder or not os.path.isdir(folder):
             return None
-        photos, masks = scale.upload_files(folder, limit_seconds=3)  # runs while the panel waits
+        photos, masks = scale.upload_files(folder, limit_seconds=3)
         key = (folder, len(photos), len(masks))
         if self._photoSurvey[0] != key:
             self._photoSurvey = (key, memory.survey(photos, masks) if photos else None)
         return self._photoSurvey[1]
 
-    def nodeResources(self, timeout=2):
+    def nodeAddress(self):
+        return self.nodeIPLineEdit.text.strip(), self.nodePortSpinBox.value
+
+    def nodeResources(self, timeout=2, address=None):
         """(memory installed GB, memory free GB, processors) of the node, or None when it does not answer."""
         try:
             from pyodm import Node
-            info = Node(self.nodeIPLineEdit.text.strip(), self.nodePortSpinBox.value, timeout=timeout).info()
+            ip, port = address or self.nodeAddress()
+            info = Node(ip, port, timeout=timeout).info()
             return info.total_memory / 2.0 ** 30, info.available_memory / 2.0 ** 30, info.cpu_cores
         except Exception:
             return None
 
-    def memoryEstimate(self, found, resources, threads=None):
-        """memory.estimate for the parameters on the panel; threads are limited to the node's processors."""
+    def memoryEstimate(self, found, resources, threads=None, quality=None, meshSize=None, limits=None):
+        """memory.estimate for the parameters on the panel; threads are limited to the node's processors.
+        limits: (disk GB, memory GB) the task is given, or None."""
         threads = threads or self.maxConcurrencySpinBox.value
         if resources and resources[2]:
             threads = min(threads, resources[2])
-        return memory.estimate(found, threads, self.factorComboBoxes["pc-quality"].currentText,
-                               int(self.factorComboBoxes["mesh-size"].currentText),
-                               resources[0] if resources else None)
+        return memory.estimate(found, threads, quality or self.factorComboBoxes["pc-quality"].currentText,
+                               int(meshSize or self.factorComboBoxes["mesh-size"].currentText),
+                               resources[0] if resources else None, limits)
 
-    def nodeDiskFree(self):
+    def nodeDiskFree(self, address=None):
         """(GB free, folder) where a node on this computer keeps its tasks, or (None, None): another
         computer's disk cannot be asked."""
         try:
-            if self.nodeIPLineEdit.text.strip() not in ("127.0.0.1", "localhost"):
+            ip, port = address or self.nodeAddress()
+            if ip not in ("127.0.0.1", "localhost"):
                 return None, None
-            containerId = pipeline.local_container_on_port(self.nodePortSpinBox.value)
+            containerId = pipeline.local_container_on_port(port)
             folder = pipeline.container_data_folder(containerId) if containerId else None
             if not folder:
                 return None, None
@@ -615,30 +686,89 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         except Exception:
             return None, None
 
-    def updateMemoryEstimate(self):
+    def _showEstimate(self, result):
+        """Show an answer of ODMLib/estimatejob.py, and keep its survey of the photos for the next question."""
+        texts, limits = result["texts"], result["limits"]
+        if result.get("key") and result.get("found"):
+            self._photoSurvey = (tuple(result["key"]), result["found"])
+        self.expectedMemoryLabel.setText(texts[0])
+        self.expectedMemoryLabel.setStyleSheet(texts[1])
+        self.expectedDiskLabel.setText(texts[2])
+        self.expectedDiskLabel.setStyleSheet(texts[3])
+        self.fitLabel.setText(texts[4])
+        self.fitLabel.setStyleSheet(texts[5])
+        for label, tip in zip((self.expectedMemoryLabel, self.expectedDiskLabel, self.fitLabel),
+                              result.get("tips") or ("", "", "")):
+            label.setToolTip(tip)
+        if limits is not None:
+            # a limit the user has not set shows what the node offers
+            for which, spinBox, value in (("disk", self.diskLimitSpinBox, limits[0]),
+                                          ("memory", self.memoryLimitSpinBox, limits[1])):
+                if not self._limitsEdited[which] and spinBox.value != int(value):
+                    blocked = spinBox.blockSignals(True)
+                    spinBox.setValue(int(value))
+                    spinBox.blockSignals(blocked)
+
+    def _estimateFailed(self, why):
+        return {"texts": [f"could not be estimated ({why})", "", "", "", "", ""], "limits": None}
+
+    def updateMemoryEstimate(self, wait=False):
+        """Work the estimate lines out again. The work (reading photos, asking the node, asking Docker) is done
+        by ODMLib/estimatejob.py in a process of its own, and shown when it answers: a thread of Slicer's
+        Python would stand still while the application is idle. wait=True does it here and now, for tests."""
+        ip, port = self.nodeAddress()
+        known = None
+        if self._photoSurvey[0]:
+            known = {"key": list(self._photoSurvey[0]), "found": self._photoSurvey[1]}
+        request = {"folder": self.imagesFolder(), "ip": ip, "port": port,
+                   "threads": self.maxConcurrencySpinBox.value,
+                   "quality": self.factorComboBoxes["pc-quality"].currentText,
+                   "mesh_size": self.factorComboBoxes["mesh-size"].currentText,
+                   "limits": self.limitsRequest(), "known": known}
+        if wait:
+            self._showEstimate(estimatejob.run(request))
+            return
+        self._stopEstimateProcess()
+        process = qt.QProcess(self.expectedMemoryLabel)   # goes away with the panel
+        self._estimateProcess = process
+        process.connect('finished(int,QProcess::ExitStatus)',
+                        lambda unusedCode, unusedStatus, process=process: self._estimateFinished(process))
+        process.connect('errorOccurred(QProcess::ProcessError)',
+                        lambda unusedError, process=process: self._estimateFinished(process, started=False))
+        process.start(sys.executable, [estimatejob.__file__, json.dumps(request)])
+        if getattr(self, "estimateLimitTimer", None) is None:
+            self.estimateLimitTimer = qt.QTimer(self.expectedMemoryLabel)
+            self.estimateLimitTimer.setSingleShot(True)
+            self.estimateLimitTimer.setInterval(30000)
+            self.estimateLimitTimer.connect('timeout()', self._estimateOverdue)
+        self.estimateLimitTimer.start()
+
+    def _stopEstimateProcess(self):
+        """Drop a question that is still being answered: only the latest one counts."""
+        process = getattr(self, "_estimateProcess", None)
+        self._estimateProcess = None
+        if process is not None:
+            process.kill()
+            process.deleteLater()
+
+    def _estimateFinished(self, process, started=True):
+        if process is not getattr(self, "_estimateProcess", None):
+            return                                        # an older question
+        self._estimateProcess = None
+        self.estimateLimitTimer.stop()
         try:
-            found = self.photoSurvey(self.imagesFolder())
-            if not found:
-                for label in (self.expectedMemoryLabel, self.expectedDiskLabel):
-                    label.setText("")
-                    label.setStyleSheet("")
-                return
-            resources = self.nodeResources()
-            est = self.memoryEstimate(found, resources)
-            installed, free = (resources[0], resources[1]) if resources else (None, None)
-            self.expectedMemoryLabel.setText(memory.summary(est, installed, free))
-            concern = memory.exceeds(est, installed, free)
-            self.expectedMemoryLabel.setStyleSheet("color: #c0392b; font-weight: bold;" if concern else "")
-            need = memory.disk(found, self.factorComboBoxes["pc-quality"].currentText, est["in_groups"])
-            free, where = self.nodeDiskFree()
-            self.expectedDiskLabel.setText(memory.disk_summary(need, free, where))
-            tight = free is not None and need > free
-            self.expectedDiskLabel.setStyleSheet("color: #c0392b; font-weight: bold;" if tight else "")
+            if not started:
+                raise RuntimeError("the estimate could not be started")
+            result = json.loads(bytes(process.readAllStandardOutput().data()).decode())
         except Exception as e:
-            self.expectedMemoryLabel.setText(f"could not be estimated ({e})")
-            self.expectedMemoryLabel.setStyleSheet("")
-            self.expectedDiskLabel.setText("")
-            self.expectedDiskLabel.setStyleSheet("")
+            result = self._estimateFailed(e)
+        process.deleteLater()
+        self._showEstimate(result)
+
+    def _estimateOverdue(self):
+        if getattr(self, "_estimateProcess", None) is not None:
+            self._stopEstimateProcess()
+            self._showEstimate(self._estimateFailed("no answer in 30 seconds"))
 
     def updateNodeDashboardLink(self):
         url = self.nodeDashboardUrl()
@@ -1181,9 +1311,7 @@ class ODMManager:
 
         for factorName, combo in self.widget.factorComboBoxes.items():
             chosen_str = combo.currentText
-            if factorName == "ignore-gsd":
-                params["ignore-gsd"] = (chosen_str.lower() == "true")
-            elif factorName == "optimize-disk-space":
+            if factorName == "optimize-disk-space":
                 params["optimize-disk-space"] = (chosen_str.lower() == "true")
             elif factorName == "no-gpu":
                 params["no-gpu"] = (chosen_str.lower() == "true")
@@ -1202,14 +1330,39 @@ class ODMManager:
                           "the number of processors the node has")
             params["max-concurrency"] = nodeInfo.cpu_cores
 
+        # Limits for large datasets, when the switch is on. Only a node with this module's pipeline
+        # knows the two options; any other would refuse or ignore them.
+        limits = None
+        limitsRequest = self.widget.limitsRequest()
+        if limitsRequest is not None:
+            limits = self.widget.resolveLimits(limitsRequest, nodeInfo.total_memory / 2.0 ** 30,
+                                               self.widget.nodeDiskFree()[0])
+            try:
+                known = {option.name for option in node.options()}
+            except Exception:
+                known = set()
+            if not {"fit-disk-gb", "fit-memory-gb"} <= known:
+                if not slicer.util.confirmYesNoDisplay(
+                        "This node cannot keep to limits; only one started with 'Launch NodeODM' here can.\n\n"
+                        "Send the task without limits?"):
+                    return
+                limits = None
+            else:
+                if limits[0]:
+                    params["fit-disk-gb"] = float(limits[0])
+                if limits[1]:
+                    params["fit-memory-gb"] = float(limits[1])
+
         # Memory the task is expected to need, against what the node has installed and free.
         memoryNote = None
+        fitNote = None
+        est = None
         try:
             found = self.widget.photoSurvey(inputFolder)
             resources = (nodeInfo.total_memory / 2.0 ** 30, nodeInfo.available_memory / 2.0 ** 30, nodeInfo.cpu_cores)
-            est = self.widget.memoryEstimate(found, resources, params["max-concurrency"])
-            memoryNote = "expected memory: " + memory.summary(est, resources[0], resources[1])
-            question = memory.warning(found, est, params["pc-quality"], params["mesh-size"], resources[0], resources[1])
+            est = self.widget.memoryEstimate(found, resources, params["max-concurrency"], limits=limits)
+            memoryNote = "expected memory: " + memory.summary(est, resources[0], resources[1], limits[1] if limits else None)
+            question = memory.warning(found, est, params["pc-quality"], params["mesh-size"], resources[0], resources[1], limits)
         except Exception as e:
             question = None
             memoryNote = f"expected memory could not be estimated ({e})"
@@ -1219,15 +1372,27 @@ class ODMManager:
         # Disk space the task is expected to need, against what is free where the node keeps its tasks.
         diskNote = None
         try:
-            need = memory.disk(found, params["pc-quality"], est["in_groups"])
+            plan = est["plan"]
+            need = memory.disk(found, params["pc-quality"], est["in_groups"], plan["scale"] if plan else 1.0)
             free, where = self.widget.nodeDiskFree()
-            diskNote = "expected disk space: " + memory.disk_summary(need, free, where)
-            question = memory.disk_warning(found, need, params["pc-quality"], free, where)
+            diskNote = "expected disk space: " + memory.disk_summary(need, free, where, limits[0] if limits else None)
+            question = memory.disk_warning(found, need, params["pc-quality"], free, where, limited=bool(plan))
         except Exception as e:
             question = None
             diskNote = f"expected disk space could not be estimated ({e})"
         if question and not slicer.util.confirmYesNoDisplay(question):
             return
+
+        # What the limits cost with these photos; asked about only when they cannot be met.
+        if limits is not None and est and est["plan"]:
+            fitText = memory.fit_summary(
+                est, self.widget.memoryEstimate(found, resources, params["max-concurrency"]))
+            fitNote = "changed to fit the limits: " + fitText.replace("\n", "; ")
+            if est["plan"]["cannot"] and not slicer.util.confirmYesNoDisplay(
+                    fitText + "\n\n"
+                    "The task is reduced as far as it goes and may still fail partway.\n\n"
+                    "Send the task anyway?"):
+                return
         
         # Generate task name based on parameters (creates a short hash-based name)
         # Sanitize here too: the field is free text, and folder-tracking stops the moment
@@ -1294,7 +1459,7 @@ class ODMManager:
         self.widget.webodmLogTextEdit.append(f"  node task UUID: {self.webodmTask.uuid}")
         self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
         self.widget.webodmLogTextEdit.append(f"  {scaleNote}")
-        for note in (threadNote, memoryNote, diskNote):
+        for note in (threadNote, memoryNote, diskNote, fitNote):
             if note:
                 self.widget.webodmLogTextEdit.append(f"  {note}")
 

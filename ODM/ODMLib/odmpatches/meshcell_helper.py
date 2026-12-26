@@ -65,8 +65,11 @@ def _rotation(rv):
     return np.eye(3) + math.sin(a) * K + (1 - math.cos(a)) * K @ K
 
 
-def estimate(point_cloud, undistorted_reconstruction, resolution_level):
-    """Depth-map pixel size on the object and longest side of the point cloud, in reconstruction units."""
+def estimate(point_cloud, undistorted_reconstruction, resolution_level, undistorted_max=None):
+    """Depth-map pixel size on the object and longest side of the point cloud, in reconstruction units.
+    undistorted_max: longer side the photos were undistorted to. The cameras in the file keep their original size,
+    and the resolution level counts halvings of the undistorted photo, so a photo written at half size and used at
+    level 0 has depth-map pixels twice the camera's (2026-12-25: without this the cell came out half as large)."""
     v = _open_ply(point_cloud); n = len(v)
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     for s in range(0, n, 20000000):
@@ -86,13 +89,14 @@ def estimate(point_cloud, undistorted_reconstruction, resolution_level):
         if cam.get("projection_type", "perspective") not in ("perspective", "brown", "simple_radial", "radial"): continue
         size = float(max(cam["width"], cam["height"])); focal = float(cam.get("focal", cam.get("focal_x", 0))) * size
         if focal <= 0: continue
+        written = min(size, float(undistorted_max)) if undistorted_max else size          # longer side of the undistorted photo
         R = _rotation(shot["rotation"]); X = P @ R.T + np.asarray(shot["translation"], float)
         z = X[:, 2]; ok = z > 0
         u = focal * X[:, 0] / np.where(ok, z, 1); w = focal * X[:, 1] / np.where(ok, z, 1)
         ok &= (np.abs(u) < cam["width"] / 2.0) & (np.abs(w) < cam["height"] / 2.0)
         if N is not None: ok &= ((N @ R.T) * X).sum(1) < 0        # surface turned towards this camera
         if ok.sum() < MIN_POINTS: continue
-        p = float(np.median(z[ok])) / focal * 2 ** resolution_level
+        p = float(np.median(z[ok])) / (focal * written / size) * 2 ** resolution_level
         px.append(p); wt.append(int(ok.sum())); groups.setdefault(shot["camera"], []).append(p)
     if len(px) < 3: raise ValueError("only %d cameras face the dense points" % len(px))
     px, wt = np.array(px), np.array(wt, float); o = np.argsort(px); cw = np.cumsum(wt[o]) / wt.sum()
@@ -110,6 +114,15 @@ def depth_and_scale(longest, cell, stock_depth):
     return depth, cell * 2 ** depth / longest, stock_cell
 
 
+def _written_note(outputs, umax):
+    """Says so when ODM undistorted the photos at a smaller size than the cameras'."""
+    try:
+        full = max(max(p.width, p.height) for p in outputs["reconstruction"].photos)
+        return " as undistorted, which is at %d of their %d pixels" % (umax, full) if umax < full else ""
+    except Exception:
+        return ""
+
+
 def choose(tree, args, outputs, stock_depth, log):
     """(depth, scale) for mesh.screened_poisson_reconstruction; scale None means stock."""
     try:
@@ -119,11 +132,21 @@ def choose(tree, args, outputs, stock_depth, log):
         from opendm.utils import get_depthmap_resolution
         dres = get_depthmap_resolution(args, outputs["reconstruction"].photos); umax = outputs["undist_image_max_size"]
         level = 0 if umax <= dres else int(round(math.log(umax / float(dres)) / math.log(2)))
-        e = estimate(tree.filtered_point_cloud, os.path.join(tree.opensfm, "undistorted", "reconstruction.json"), level)
+        e = estimate(tree.filtered_point_cloud, os.path.join(tree.opensfm, "undistorted", "reconstruction.json"), level, umax)
+        fit = 1.0                                   # < 1 when the task's budget made the photos for the depth maps smaller (fitbudget.py)
+        try:
+            from opendm import objectcrop
+            fit = min(1.0, max(0.05, float(objectcrop.scale(tree.openmvs))))
+        except Exception:
+            pass
+        if fit < 1.0:
+            log.ODM_INFO("Mesh cell: the depth maps were made at %.0f%% of full size to fit the task's budget, so one depth-map pixel on the object is "
+                         "%.5g units and the cell %.5g instead of %.5g" % (100 * fit, e["pixel"] / fit, c * e["pixel"] / fit, c * e["pixel"]))
+            e["pixel"] = e["pixel"] / fit
         cell = c * e["pixel"]; depth, scale, stock_cell = depth_and_scale(e["longest"], cell, stock_depth)
         log.ODM_INFO("Mesh cell: one depth-map pixel on the object is %.5g units (75th percentile of %d cameras, range %.5g-%.5g; "
-                     "depth maps at 1/%d of the photos; by camera model: %s)" % (e["pixel"], e["cameras"], e["pixel_min"], e["pixel_max"],
-                     2 ** level, "; ".join("%s: %d cameras, median %.5g" % (k, g[0], g[1]) for k, g in e["per_camera_model"].items())))
+                     "depth maps at 1/%d of the photos%s; by camera model: %s)" % (e["pixel"], e["cameras"], e["pixel_min"], e["pixel_max"],
+                     2 ** level, _written_note(outputs, umax), "; ".join("%s: %d cameras, median %.5g" % (k, g[0], g[1]) for k, g in e["per_camera_model"].items())))
         if scale is None:
             log.ODM_INFO("Mesh cell: wanted %.5g (%s x pixel) but --mesh-octree-depth %d already gives %.5g; keeping it" % (cell, c, stock_depth, stock_cell))
         else:

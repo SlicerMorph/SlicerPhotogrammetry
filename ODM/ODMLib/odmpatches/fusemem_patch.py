@@ -84,7 +84,7 @@ def patch_mvstex(s):
     if MARKER in s: raise SystemExit("already patched")
     s = once(s, "from opendm.gltf import obj2glb\n", "from opendm.gltf import obj2glb\nfrom opendm import fusemem  # %s\n" % MARKER, "import")
     s = once(s, "                    'numThreads': '--num_threads=%s' % args.max_concurrency,\n",
-             "                    'numThreads': '--num_threads=%s' % fusemem.texture_threads(args.max_concurrency, r['model'], reconstruction.photos),  # " + MARKER + "\n",
+             "                    'numThreads': '--num_threads=%s' % fusemem.texture_threads(args.max_concurrency, r['model'], reconstruction.photos, outputs.get('undist_image_max_size')),  # " + MARKER + "\n",
              "texrecon thread count")
     compile(s, "mvstex.py", "exec")
     return s

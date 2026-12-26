@@ -37,10 +37,29 @@ That sum against the measured peak:
   primate 720 photos           83.3 GB   measured 84 GB (workstation, one merge), 92 GB (node, merge in groups)
 It is up to 13% under the measured peak, so 12.5% is added on top (Murat's reading of these numbers, 2026-12-25);
 with it the estimate is at or above every measured peak. The peak is in the depth-map step; everything but the
-model is deleted afterwards. Merging in groups keeps extra copies: one measurement, 9% more.
+model is deleted afterwards. Merging in groups keeps extra copies only when the photos have no masks (one
+measurement, 9% more); photos cut to their mask are not cut a second time.
+
+Limits ("Use memory and disk more efficiently for large datasets"): a task may be given a disk and a memory limit
+(the task options fit-disk-gb / fit-memory-gb). What it then gives up is worked out by odmpatches/fitbudget.py,
+the rule the task itself applies, loaded from here: texture before geometry, geometry by the smallest factor.
+estimate() and disk() follow that plan when limits are given. Measured on the cloud node, primate, 720 photos
+(full detail 85.6 GB memory, 89.6 GB disk, 97.6 min):
+  disk 60, memory 100   depth maps at 82%                              62.0 GB, 59.1 GB, 0.81 x the time
+  disk 90, memory 60    depth maps at 96%, texture from 450 photos     49.5 GB, 78.8 GB, 1.02 x
+  disk 45, memory 50    depth maps at 68%, texture from 687 photos     42.5 GB, 42.2 GB, 0.77 x
+Those three are the stages from the depth maps on. The whole task, photos to model, same node (2026-12-26):
+  disk 60, memory 60    depth maps at 80%, texture from 656 photos     51.6 GB, 55.8 GB, 73 min, 0.010 mm from full detail
+  disk 88, memory 103   depth maps at 98% (the limits offered there)   85.0 GB, 79.5 GB, 97 min, 0.006 mm
+and from the module to a node on the workstation: mountain beaver, 576 photos, disk 9, memory 22: depth maps at
+82%, texture from 497 photos, folder 6.4 GB, limited steps 13 GB (feature detection 22 GB), 27 min, 0.014 mm.
+The plan made here, before the task, is an estimate: the task measures its own folder and decides then (primate,
+disk 60: plan 75%, task 82%; mountain beaver 576 photos, disk 9, sent from the module: plan 82%, task 82%, with
+32 masks sampled; with 12 the plan said 87%).
 """
 import importlib.util
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -54,7 +73,10 @@ FEATURES_GB_PER_WORKER = 1.1
 FEATURES_GB_MOST = 35.0
 DISK_BYTES_PER_DEPTH_PIXEL = 46.0
 DISK_MB_PER_OBJECT_MEGAPIXEL = 4.0
-DISK_IN_GROUPS = 1.09
+DISK_IN_GROUPS = 1.09      # only without masks
+SWITCH = "Use memory and disk more efficiently for large datasets"   # the panel's name for the limits
+LIMIT_SHARE_OF_INSTALLED = 0.9   # limits offered for a node: this share of its memory, and of the free disk space
+LIMIT_SHARE_OF_FREE_DISK = 0.9
 DISK_MARGIN = 1.125        # the sum below came out up to 13% under the measured peak (beaver sessions)
 
 _rules = {}
@@ -70,7 +92,7 @@ def rules(name):
     return _rules[name]
 
 
-def survey(photos, masks, photo_sample=24, mask_sample=12):
+def survey(photos, masks, photo_sample=24, mask_sample=32):
     """Photo count, megapixels, and for a sample of the masks their size, the box around the object and the number
     of object pixels. Returns None when no photo can be read."""
     from PIL import Image
@@ -136,12 +158,80 @@ def cut_photos(found, level):
     return sum(pixels) / len(pixels) / 1e6, sum(m["object"] for m in samples) / sum(pixels)
 
 
-def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None):
+def fit(found, threads, pc_quality="ultra", mesh_size=3000000, disk_gb=None, memory_gb=None):
+    """What a task with these limits gives up, and what it is then expected to need: the plan of
+    odmpatches/fitbudget.py (scale, cell_factor, texture_photos, merge_in_groups, changed, fits, cannot, why)."""
+    level = RESOLUTION_LEVEL.get(str(pc_quality), 1)
+    mp_cut, share_cut = cut_photos(found, level)
+    return rules("fitbudget").plan(found["photos"], found["megapixels"], found["megapixels_max"], found["share"],
+                                   mp_cut, share_cut, level, disk_gb or None, memory_gb or None,
+                                   found.get("stored_gb", 0.0), int(mesh_size), max(1, int(threads)))
+
+
+def changes(est, plain):
+    """The settings a task with limits runs with that differ from the same task without limits, one per line,
+    each with its default. est, plain: estimate() with and without the limits."""
+    lines = []
+    if est["scale"] < 1.0:
+        # polygons: from the expected face counts; without masks those are not known, and follow the depth pixels
+        polygons = est["faces"] / plain["faces"] if est["masked"] and plain["faces"] else est["scale"] ** 2
+        lines.append("Depth maps: %.0f%% size, mesh: %.0f%% of the polygons (default 100%%)"
+                     % (100 * est["scale"], 100 * polygons))
+    if est["texture_photos"] < est["photos"]:
+        lines.append("Texture: from %d photos (default all %d)" % (est["texture_photos"], est["photos"]))
+    if est["dense_threads"] != plain["dense_threads"]:
+        lines.append("Depth-map threads: %d (default %d)" % (est["dense_threads"], plain["dense_threads"]))
+    if est["texture_threads"] != plain["texture_threads"]:
+        lines.append("Texturing threads: %d (default %d)" % (est["texture_threads"], plain["texture_threads"]))
+    if est["in_groups"] != plain["in_groups"]:
+        lines.append("Depth maps merged: %s (default %s)" % (("in groups", "at once") if est["in_groups"] else ("at once", "in groups")))
+    return lines
+
+
+def fit_summary(est, plain):
+    """Lines for the panel: what the limits change from the defaults for these photos."""
+    plan = est["plan"]
+    lines = []
+    if plan and plan["cannot"]:
+        needs = []
+        for reason in plan["cannot"]:                     # "disk: about 35 GB are needed even with ..."
+            gb = re.search(r"about (\d+) GB", reason)
+            needs.append("%s GB %s" % (gb.group(1), reason.split(":")[0]) if gb else reason)
+        lines.append("Does not fit: needs %s at minimum." % " and ".join(needs))
+    lines += changes(est, plain)
+    return "\n".join(lines) or "Nothing."
+
+
+def fit_tooltip(plan):
+    """The longer account behind fit_summary()."""
+    if not plan:
+        return ""
+    lines = list(plan["why"]) or ["These photos fit the limits as they are."]
+    if plan["scale"] < 1.0:
+        lines.append("The smallest detail of the mesh is about %.2f x larger than at full resolution." % plan["cell_factor"])
+    lines.append("Texture is reduced before the mesh. The task takes about as long as without limits, or less.")
+    return "\n".join(line[0].upper() + line[1:] for line in lines)
+
+
+def limits_for_node(installed_gb, disk_free_gb):
+    """(memory limit, disk limit) in whole GB offered for a node; 0 where the node's figure is not known."""
+    return (int(LIMIT_SHARE_OF_INSTALLED * installed_gb) if installed_gb else 0,
+            int(LIMIT_SHARE_OF_FREE_DISK * disk_free_gb) if disk_free_gb else 0)
+
+
+def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None, limits=None):
     """Expected peak in GB and the step that holds it.
 
     found: survey() result. node_gb: memory installed on the node, when known; the thread counts and the merge are
-    then limited the way the pipeline will limit them."""
+    then limited the way the pipeline will limit them. limits: (disk GB, memory GB) the task is given, 0 or None
+    for none; the estimate is then that of the task as fit() plans it, and the plan is returned under 'plan'."""
     cap, fuse = rules("threadcap"), rules("fusemem")
+    plan = None
+    if limits and (limits[0] or limits[1]):
+        plan = fit(found, threads, pc_quality, mesh_size, limits[0], limits[1])
+    scale2 = plan["scale"] ** 2 if plan else 1.0
+    # memory the task's own rules may use, in place of the shares of the node's memory
+    rule_gb = rules("fitbudget").RULE_SHARE * limits[1] if plan and limits[1] else None
     n, mp, mp_max = found["photos"], found["megapixels"], found["megapixels_max"]
     masked = found["share"] is not None
     share = found["share"] if masked else UNMASKED_SHARE
@@ -149,7 +239,7 @@ def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None
     mp_cut, share_cut = cut_photos(found, level)
     if share_cut is None:
         share_cut = UNMASKED_SHARE
-    depth_scale = 4.0 ** (1 - level)          # depth pixels compared with ultra
+    depth_scale = 4.0 ** (1 - level) * scale2  # depth pixels compared with ultra at full size
     threads = max(1, int(threads))
 
     # feature detection
@@ -163,74 +253,93 @@ def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None
     base = max(cap.BASE_MIN, cap.BASE_PER_PHOTO_MP * n * mp_cut * depth_scale)
     per_thread = cap.DENSE_PER_MP_THREAD * mp_cut * depth_scale
     dense_threads = threads
-    if node_gb:
-        dense_threads = max(1, min(threads, max(cap.FLOOR, int((cap.SHARE * node_gb - base) / per_thread))))
+    dense_gb = rule_gb or (cap.SHARE * node_gb if node_gb else None)
+    if dense_gb:
+        dense_threads = max(1, min(threads, max(cap.FLOOR, int((dense_gb - base) / per_thread))))
     depth_maps = base + per_thread * dense_threads
 
     # merging the depth maps
-    pixels = n * mp_cut * 1e6 / 4.0 ** level
+    pixels = n * mp_cut * 1e6 / 4.0 ** level * scale2
     one_pass = 1.05 * (fuse.FIXED_BYTES + pixels * (fuse.BYTES_PER_DEPTH_PIXEL
                        + fuse.BYTES_PER_POINT * fuse.POINTS_PER_VALID_PIXEL * share_cut)) / 2 ** 30
-    in_groups = bool(node_gb) and one_pass > 0.70 * node_gb
-    merging = 0.70 * node_gb if in_groups else one_pass
+    merge_gb = rule_gb or (0.70 * node_gb if node_gb else None)
+    in_groups = bool(merge_gb) and one_pass > merge_gb
+    merging = merge_gb if in_groups else one_pass
 
     # texturing
     faces = 2.0 * int(mesh_size)              # ODM's own upper limit
     if masked:
         # the mesh cell follows the depth-map pixel, so each quality step down quarters the faces (not measured)
         faces = min(faces, FACES_PER_OBJECT_PIXEL * share * mp * 1e6 * depth_scale)
-    texture_base = fuse.TEX_FIXED_GB + fuse.TEX_BYTES_PER_FACE_PHOTO * faces * n / 2 ** 30
+    texture_photos = plan["texture_photos"] if plan else n
+    texture_base = fuse.TEX_FIXED_GB + fuse.TEX_BYTES_PER_FACE_PHOTO * faces * texture_photos / 2 ** 30
     texture_per_thread = fuse.TEX_GB_PER_THREAD_PER_MEGAPIXEL * mp_max
     texture_threads = threads
-    if node_gb:
-        texture_threads = int(max(1, min(threads, (0.80 * node_gb - texture_base) // texture_per_thread)))
+    texture_gb = rule_gb or (0.80 * node_gb if node_gb else None)
+    if texture_gb:
+        texture_threads = int(max(1, min(threads, (texture_gb - texture_base) // texture_per_thread)))
     texturing = texture_base + texture_per_thread * texture_threads
 
     steps = {"feature detection": features, "undistortion": undistortion, "depth maps": depth_maps,
              "merging the depth maps": merging, "texturing": texturing}
     step = max(steps, key=steps.get)
     return {"peak_gb": steps[step], "step": step, "steps": steps, "one_pass_gb": one_pass, "in_groups": in_groups,
-            "threads": threads, "masked": masked}
+            "threads": threads, "masked": masked, "plan": plan,
+            # the settings the pipeline arrives at (changes() compares them with those of a task without limits)
+            "scale": plan["scale"] if plan else 1.0, "photos": n, "texture_photos": texture_photos, "faces": faces,
+            "dense_threads": dense_threads, "texture_threads": texture_threads}
 
 
-def disk(found, pc_quality="ultra", in_groups=False):
-    """Expected peak size in GB of the task's working folder on the node."""
+def disk(found, pc_quality="ultra", in_groups=False, scale=1.0):
+    """Expected peak size in GB of the task's working folder on the node. scale: that of the depth maps when the
+    task is given limits (fit()), 1.0 otherwise."""
     level = RESOLUTION_LEVEL.get(str(pc_quality), 1)
     mp_cut, _ = cut_photos(found, level)
     n, mp = found["photos"], found["megapixels"]
     share = found["share"] if found["share"] is not None else UNMASKED_SHARE
-    depth_maps = DISK_BYTES_PER_DEPTH_PIXEL * n * mp_cut * 1e6 / 4.0 ** level / 2 ** 30
-    if in_groups:
+    depth_maps = DISK_BYTES_PER_DEPTH_PIXEL * n * mp_cut * 1e6 / 4.0 ** level / 2 ** 30 * scale ** 2
+    if in_groups and not found.get("masks"):
         depth_maps *= DISK_IN_GROUPS
     return DISK_MARGIN * (found.get("stored_gb", 0.0) + DISK_MB_PER_OBJECT_MEGAPIXEL * n * mp * share / 1024.0
                           + depth_maps)
 
 
-def disk_summary(need_gb, free_gb=None, where=None):
+def disk_summary(need_gb, free_gb=None, where=None, limit_gb=None):
     """One line for the panel."""
-    text = "about %.0f GB while the task runs" % need_gb
+    text = "%.0f GB needed" % need_gb
     if free_gb is not None:
-        text += "; %.0f GB free%s" % (free_gb, " in " + where if where else " on the node")
-    return text
+        text += ", %.0f GB free" % free_gb
+    return text + "."
 
 
-def disk_warning(found, need_gb, pc_quality, free_gb, where=None):
-    """Text of the question asked before a task that may fill the disk, or None."""
+def disk_tooltip(free_gb=None, where=None, limit_gb=None):
+    lines = ["Largest size of the task's working folder; all but the model is deleted when the task ends."]
+    if limit_gb:
+        lines.append("Limit: %.0f GB." % limit_gb)
+    lines.append("Free space is that of %s." % where if free_gb is not None and where
+                 else "The free space of a node on another computer is not known.")
+    return "\n".join(lines)
+
+
+def disk_warning(found, need_gb, pc_quality, free_gb, where=None, limited=False):
+    """Text of the question asked before a task that may fill the disk, or None. limited: the task is given
+    limits already (otherwise that is what is suggested, when it would make the task fit)."""
     if free_gb is None or need_gb <= free_gb:
         return None
-    lines = ["This task is expected to need about %.0f GB of disk space while it runs." % need_gb,
-             "%s has %.0f GB free." % (where or "The node's data folder", free_gb),
-             "If the disk fills up, the task fails partway and no model is produced."]
+    lines = ["The task needs about %.0f GB of disk space; %.0f GB is free. It may fail partway." % (need_gb, free_gb)]
+    plan = None if limited else fit(found, MIN_THREADS, pc_quality, disk_gb=LIMIT_SHARE_OF_FREE_DISK * free_gb)
     order = ["ultra", "high", "medium", "low", "lowest"]
     lower = order[order.index(str(pc_quality)) + 1:] if str(pc_quality) in order else []
-    for quality in lower:
-        need = disk(found, quality)
-        if need <= free_gb:
-            lines.append("With pc-quality %s it would need about %.0f GB, which fits; the mesh is then coarser "
-                         "(each step down doubles the size of its smallest detail)." % (quality, need))
-            break
+    if plan and plan["fits"]:
+        lines.append("\"%s\" would make it fit, with the mesh at %.0f%% resolution." % (SWITCH, 100 * plan["scale"]))
     else:
-        lines.append("Fewer photos, or more free space, are needed for it to fit.")
+        for quality in lower:
+            need = disk(found, quality)
+            if need <= free_gb:
+                lines.append("pc-quality %s would fit (%.0f GB), with a coarser mesh." % (quality, need))
+                break
+        else:
+            lines.append("It needs fewer photos or more free space.")
     lines.append("Send the task anyway?")
     return "\n\n".join(lines)
 
@@ -244,54 +353,55 @@ def exceeds(est, installed_gb, free_gb):
     return None
 
 
-def threads_that_fit(found, threads, pc_quality, mesh_size, installed_gb, free_gb):
+def threads_that_fit(found, threads, pc_quality, mesh_size, installed_gb, free_gb, limits=None):
     """Largest thread count below `threads` whose estimate is no concern, or None."""
     for t in range(int(threads) - 1, MIN_THREADS - 1, -1):
-        if not exceeds(estimate(found, t, pc_quality, mesh_size, installed_gb), installed_gb, free_gb):
+        if not exceeds(estimate(found, t, pc_quality, mesh_size, installed_gb, limits), installed_gb, free_gb):
             return t
     return None
 
 
-def node_text(installed_gb, free_gb):
-    if not installed_gb:
-        return ""
-    return "the node has %.0f GB installed, %.0f GB free now" % (installed_gb, free_gb or 0)
+UNLIMITED_STEPS = ("feature detection", "undistortion")     # a memory limit does not reduce these; fewer threads do
 
 
-def summary(est, installed_gb=None, free_gb=None):
+def summary(est, installed_gb=None, free_gb=None, limit_gb=None):
     """One line for the panel."""
-    text = "about %.0f GB at the peak (%s)" % (est["peak_gb"], est["step"])
-    if installed_gb:
-        text += "; " + node_text(installed_gb, free_gb)
-    else:
-        text += "; node not reachable, so its memory is not known"
-    if est["in_groups"]:
-        text += ". Depth maps are merged in groups to fit, which takes longer"
+    text = "%.0f GB needed" % est["peak_gb"]
+    text += ", %.0f GB free." % free_gb if installed_gb and free_gb is not None else ". Node not reachable."
+    if limit_gb and est["peak_gb"] > limit_gb:
+        text += " Over the %.0f GB limit" % limit_gb
+        text += ": lower max-concurrency." if est["step"] in UNLIMITED_STEPS else "."
     if not est["masked"]:
-        text += ". No masks found: rough estimate"
+        text += " No masks: rough estimate."
     return text
 
 
-def warning(found, est, pc_quality, mesh_size, installed_gb, free_gb):
+def memory_tooltip(est, installed_gb=None, limit_gb=None):
+    lines = ["Peak of the task, reached in: %s." % est["step"]]
+    if installed_gb:
+        lines.append("The node has %.0f GB installed." % installed_gb)
+    if limit_gb:
+        lines.append("Limit: %.0f GB. It does not reduce feature detection and undistortion; fewer threads do." % limit_gb)
+    if est["in_groups"]:
+        lines.append("The depth maps are merged in groups to fit.")
+    return "\n".join(lines)
+
+
+def warning(found, est, pc_quality, mesh_size, installed_gb, free_gb, limits=None):
     """Text of the question asked before a task that may run out of memory, or None."""
     why = exceeds(est, installed_gb, free_gb)
     if not why:
         return None
-    lines = ["This task is expected to need about %.0f GB of memory at its peak (%s)." % (est["peak_gb"], est["step"])]
-    if why == "installed":
-        lines.append("The node has %.0f GB installed." % installed_gb)
+    have = "the node has %.0f GB" % installed_gb if why == "installed" else "only %.0f GB is free on the node" % free_gb
+    lines = ["The task needs about %.0f GB of memory (%s); %s. It may fail partway." % (est["peak_gb"], est["step"], have)]
+    fewer = threads_that_fit(found, est["threads"], pc_quality, mesh_size, installed_gb, free_gb, limits)
+    if fewer:
+        lower = estimate(found, fewer, pc_quality, mesh_size, installed_gb, limits)
+        lines.append("max-concurrency %d would fit (%.0f GB) and take longer." % (fewer, lower["peak_gb"]))
+    elif not limits:
+        lines.append("\"%s\" may make it fit." % SWITCH)
     else:
-        lines.append("The node has %.0f GB installed, but only %.0f GB is free right now; other programs are "
-                     "using the rest." % (installed_gb, free_gb))
-    lines.append("If memory runs out, the task is stopped partway and no model is produced.")
-    fit = threads_that_fit(found, est["threads"], pc_quality, mesh_size, installed_gb, free_gb)
-    if fit:
-        lower = estimate(found, fit, pc_quality, mesh_size, installed_gb)
-        lines.append("With max-concurrency %d the expected peak is about %.0f GB, which fits (the task takes longer)."
-                     % (fit, lower["peak_gb"]))
-    else:
-        lines.append("A lower max-concurrency is not enough. Fewer photos, a lower pc-quality or a smaller mesh-size "
-                     "lower the need; otherwise the task needs a node with more memory.")
+        lines.append("It needs fewer photos or a node with more memory.")
     lines.append("Send the task anyway?")
     return "\n\n".join(lines)
 

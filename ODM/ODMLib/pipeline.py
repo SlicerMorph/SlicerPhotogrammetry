@@ -62,6 +62,8 @@ M_DENSE = "SlicerPhotogrammetry dense thread cap"
 M_CAMERAS = "SlicerPhotogrammetry cameras kept for the mesh cell"
 M_CROP = "SlicerPhotogrammetry object crop"
 M_GPU = "SlicerPhotogrammetry gpu check"
+M_TASK = "SlicerPhotogrammetry task options"
+M_FIT = "SlicerPhotogrammetry fit budget"
 
 # File in the mount folder -> (where the container sees it, text it must contain).
 FILES = {
@@ -77,11 +79,13 @@ FILES = {
     "undistort.py": (f"{_OPENSFM}/undistort.py", [M_UNDISTORT, M_UNDISTORT_CAP]),
     "reconstruction.py": (f"{_OPENSFM}/reconstruction.py", [M_OUTLIER]),
     "features_processing.py": (f"{_OPENSFM}/features_processing.py", ["_features_inside_mask", "ODM_MASK_FEATURES"]),
-    "openmvs.py": (f"{_STAGES}/openmvs.py", [M_FUSION, M_DENSE, M_CAMERAS, M_CROP]),
+    "openmvs.py": (f"{_STAGES}/openmvs.py", [M_FUSION, M_DENSE, M_CAMERAS, M_CROP, M_FIT]),
+    "fitbudget.py": (f"{_OPENDM}/fitbudget.py", ["def plan", "def texture_cameras", "def apply_memory_budget"]),
     "export_openmvs.py": (f"{_OPENSFM}/actions/export_openmvs.py", [M_CROP]),
     "objectcrop.py": (f"{_OPENDM}/objectcrop.py", ["def prepare", "def plan"]),
     "gpu.py": (f"{_OPENDM}/gpu.py", [M_GPU]),
-    "mvstex.py": (f"{_STAGES}/mvstex.py", [M_FUSION]),
+    "config.py": (f"{_OPENDM}/config.py", [M_TASK, "--fit-disk-gb", "--fit-memory-gb"]),
+    "mvstex.py": (f"{_STAGES}/mvstex.py", [M_FUSION, M_FIT]),
     "fusemem.py": (f"{_OPENDM}/fusemem.py", ["def texture_threads", "def wanted"]),
     "threadcap.py": (f"{_OPENDM}/threadcap.py", ["def dense_threads", "def undistort_workers"]),
 }
@@ -106,6 +110,11 @@ TASK_OPTIONS = {
     # The stages after texturing (georeferenced point cloud, report) make nothing the module uses.
     "end-with": "mvs_texturing",
     "skip-report": True,
+    # ODM otherwise shrinks the photos by a rule made for aerial surveys (ground sampling distance against the
+    # orthophoto resolution, from the cameras' height above "the ground"). Around a specimen that height means
+    # nothing: on one session it came out negative and every photo was halved (texture at half resolution, and
+    # the depth-map step no longer cut to the specimen). The photos are always used at their own size.
+    "ignore-gsd": True,
 }
 
 
@@ -207,9 +216,15 @@ def build(folder, image=IMAGE):
         # opensfm/actions/export_openmvs.py and /code/stages/openmvs.py
         ("photos cut to the object for the depth maps", "objectcrop_patch.py", [s("crop"), image, s("openmvs.py")],
          s("crop", "openmvs.py"), [M_FUSION, M_DENSE, M_CAMERAS, M_CROP]),
+        # /code/stages/openmvs.py and /code/stages/mvstex.py again: a task inside its disk and memory budget
+        ("task fitted to its disk and memory budget", "fitbudget_patch.py", [s("fit"), s("crop", "openmvs.py"), s("mem", "mvstex_threads.py")],
+         s("fit", "openmvs.py"), [M_FUSION, M_DENSE, M_CAMERAS, M_CROP, M_FIT]),
         # /code/opendm/gpu.py
         ("graphics card asked, not assumed", "gpucheck_patch.py", [s("gpu.py"), image],
          s("gpu.py"), [M_GPU]),
+        # /code/opendm/config.py
+        ("task options of the module's own", "taskoptions_patch.py", [s("config.py"), image],
+         s("config.py"), [M_TASK]),
     ]
     for what, generator, arguments, output, markers in steps:
         ok, printed = _run_generator(generator, *arguments)
@@ -232,9 +247,9 @@ def build(folder, image=IMAGE):
         "matching.py": s("matching.py"), "undistort.py": s("undistort.py"),
         "reconstruction.py": s("reconstruction.py"),
         "features_processing.py": s("feat", "features_processing.py"),
-        "openmvs.py": s("crop", "openmvs.py"), "mvstex.py": s("mem", "mvstex_threads.py"),
+        "openmvs.py": s("fit", "openmvs.py"), "mvstex.py": s("fit", "mvstex.py"), "fitbudget.py": s("fit", "fitbudget.py"),
         "export_openmvs.py": s("crop", "export_openmvs.py"), "objectcrop.py": s("crop", "objectcrop.py"),
-        "gpu.py": s("gpu.py"),
+        "gpu.py": s("gpu.py"), "config.py": s("config.py"),
         "fusemem.py": s("mem", "fusemem.py"), "threadcap.py": s("dense", "threadcap.py"),
     }
     problem = None

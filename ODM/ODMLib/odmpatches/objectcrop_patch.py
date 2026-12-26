@@ -42,7 +42,8 @@ E_HELPER = '''
 # ---- %s (opendm/objectcrop.py) ----
 def _sp_object_crop(reconstruction, udata, export_only, exporter):
     """{shot id: (cut photo, cut mask, camera id)}. A cut photo keeps its focal length and pose; its camera differs
-    from the whole photo's only in size and in the principal point, moved by the rectangle's corner."""
+    from the whole photo's only in size and in the principal point, moved by the rectangle's corner. Sizes are those
+    of the undistorted photos as written (ODM may undistort at a smaller size than the camera's)."""
     record = os.path.join(udata.data_path, "openmvs", "objectcrop.json")
     try:
         if os.path.exists(record):
@@ -67,17 +68,18 @@ def _sp_object_crop(reconstruction, udata, export_only, exporter):
                                   shot.camera.width, shot.camera.height)
         cut = oc.prepare(shots, os.path.join(udata.data_path, "openmvs"))
         out = {}
-        for shot_id, (image, mask, (x0, y0, w, h)) in cut.items():
+        for shot_id, (image, mask, (x0, y0, w, h), (W, H), (w2, h2)) in cut.items():
             camera = reconstruction.shots[shot_id].camera
-            W, H = camera.width, camera.height
-            f = camera.focal * max(W, H)
-            K = np.array([[f, 0, (W - 1.0) / 2.0 - x0], [0, f, (H - 1.0) / 2.0 - y0], [0, 0, 1]])
+            f = camera.focal * max(W, H)          # W, H: the undistorted photo as written
+            sx, sy = w2 / float(w), h2 / float(h)  # 1 unless the task's budget made the cut photos smaller (fitbudget.py)
+            # pixel centres: a pixel x of the cut photo is at (x + 0.5) * sx - 0.5 in the reduced one
+            K = np.array([[f * sx, 0, ((W - 1.0) / 2.0 - x0 + 0.5) * sx - 0.5], [0, f * sy, ((H - 1.0) / 2.0 - y0 + 0.5) * sy - 0.5], [0, 0, 1]])
             name = "%%s cut %%s" %% (camera.id, shot_id)
-            exporter.add_camera(name, K, int(w), int(h))
-            out[shot_id] = (image, mask, name)
+            exporter.add_camera(name, K, int(w2), int(h2))
+            out[shot_id] = (image, mask or udata._undistorted_mask_file(shot_id), name)
         return out
     except Exception as e:
-        print("[object crop] not applied (%%s); photos are passed whole" %% e, flush=True)
+        print("[object crop] WARNING: not applied (%%s: %%s); photos are passed whole, so depth maps are made for whole photos" %% (type(e).__name__, e), flush=True)
         try:
             if os.path.exists(record):
                 os.remove(record)
@@ -115,7 +117,7 @@ S_STEPS = [
      ["                cmd = 'export_openmvs'",
       "                _sp_res = get_depthmap_resolution(args, photos)  # %s" % MARKER,
       "                _sp_level = 0 if outputs[\"undist_image_max_size\"] <= _sp_res else int(round(math.log(outputs['undist_image_max_size'] / float(_sp_res)) / math.log(2)))",
-      "                objectcrop.before_export(_sp_level, 320 if args.pc_quality in [\"low\", \"lowest\"] else 640, args.max_concurrency)",
+      "                objectcrop.before_export(_sp_level, 320 if args.pc_quality in [\"low\", \"lowest\"] else 640, args.max_concurrency, args.mesh_size)",
       "                octx.run(cmd)"]),
     (["            if not io.file_exists(openmvs_scene_file) or self.rerun():"],
      ["            if not io.file_exists(openmvs_scene_file) or self.rerun() or not objectcrop.scene_usable(tree.openmvs):"]),
@@ -126,9 +128,9 @@ S_STEPS = [
       "            if _sp_crop and int(_sp_crop.get('level', -1)) != int(resolution_level):",
       "                raise system.ExitException('The photos were cut for depth-map level %s, not %s; delete %s and run again' % (_sp_crop.get('level'), resolution_level, tree.openmvs))",
       "            min_resolution = objectcrop.min_resolution(_sp_crop, min_resolution)",
-      "            _sp_photos = objectcrop.sizes(_sp_crop, photos)"]),
+      "            _sp_photos = objectcrop.sizes(tree.openmvs, photos, outputs['undist_image_max_size'])"]),
     (['                "--max-threads %s" % __import__("opendm.threadcap", fromlist=["x"]).dense_threads(args.max_concurrency, photos, log),  # SlicerPhotogrammetry dense thread cap'],
-     ['                "--max-threads %s" % __import__("opendm.threadcap", fromlist=["x"]).dense_threads(args.max_concurrency, _sp_photos, log),  # SlicerPhotogrammetry dense thread cap']),
+     ['                "--max-threads %s" % __import__("opendm.threadcap", fromlist=["x"]).dense_threads(args.max_concurrency, _sp_photos, log, resolution_level),  # SlicerPhotogrammetry dense thread cap']),
     (['            fuse_in_groups = fusemem.wanted(photos, resolution_level, os.path.join(tree.opensfm, "undistorted", "masks"))'],
      ['            fuse_in_groups = fusemem.wanted(_sp_photos, resolution_level, objectcrop.masks_dir(_sp_crop, os.path.join(tree.opensfm, "undistorted", "masks")))']),
     # the calls that load photos without the first call's --min-resolution
