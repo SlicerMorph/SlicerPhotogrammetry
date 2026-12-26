@@ -359,13 +359,19 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         limitsLayout.setContentsMargins(0, 0, 0, 0)
         self.memoryLimitSpinBox = qt.QSpinBox()
         self.diskLimitSpinBox = qt.QSpinBox()
-        for label, spinBox, most, offered in (
-                ("Memory limit:", self.memoryLimitSpinBox, 4096, "90% of the memory the node has"),
-                ("Disk limit:", self.diskLimitSpinBox, 100000, "90% of the free space where the node keeps its tasks")):
+        for label, spinBox, most, toolTip in (
+                ("Memory limit:", self.memoryLimitSpinBox, 4096,
+                 "Fewer threads, then fewer photos for the texture.\n"
+                 "Fewer threads take longer, though not in proportion: a quarter of the threads took about "
+                 "twice as long, not four times.\n"
+                 "Default: 90% of the node's memory."),
+                ("Disk limit:", self.diskLimitSpinBox, 100000,
+                 "Smaller depth maps, so fewer polygons in the mesh.\n"
+                 "Default: 90% of the node's free disk space.")):
             spinBox.setRange(0, most)
             spinBox.setSuffix(" GB")
             spinBox.setSpecialValueText("no limit")
-            spinBox.setToolTip(f"Offered: {offered}.\nLower it to leave more room for other programs and files.")
+            spinBox.setToolTip(toolTip)
             limitsLayout.addWidget(qt.QLabel(label))
             limitsLayout.addWidget(spinBox)
         limitsLayout.addStretch(1)
