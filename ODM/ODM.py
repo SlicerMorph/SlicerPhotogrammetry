@@ -12,8 +12,10 @@ import ctk
 import slicer
 import subprocess
 import json
+import shutil
+import tempfile
 from slicer.ScriptedLoadableModule import *
-from ODMLib import estimatejob, memory, pipeline, scale, scalecheck
+from ODMLib import estimatejob, jobs, memory, pipeline, scale, scalecheck
 
 
 class ODM(ScriptedLoadableModule):
@@ -54,11 +56,13 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # NodeODM connection
         self.nodeIPLineEdit = None
         self.nodePortSpinBox = None
+        self.nodeTokenLineEdit = None
         
         # WebODM task UI
         self.launchWebODMTaskButton = None
         self.webodmLogTextEdit = None
-        self.stopMonitoringButton = None
+        self.jobsTable = None
+        self.removeJobButton = None
         self.cancelTaskButton = None
         self.reconnectTaskButton = None
         self.nodeDashboardLabel = None
@@ -238,6 +242,11 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.nodePortSpinBox.setToolTip("Port number on which NodeODM is listening. Commonly 3001 or 3002.")
         webodmTaskFormLayout.addRow("Node Port:", self.nodePortSpinBox)
 
+        self.nodeTokenLineEdit = qt.QLineEdit()
+        self.nodeTokenLineEdit.setEchoMode(qt.QLineEdit.Password)
+        self.nodeTokenLineEdit.setToolTip("Access token of the node. Empty for a node launched here.")
+        webodmTaskFormLayout.addRow("Node Token:", self.nodeTokenLineEdit)
+
         self.nodeDashboardLabel = qt.QLabel()
         self.nodeDashboardLabel.setOpenExternalLinks(True)
         self.nodeDashboardLabel.setToolTip(
@@ -247,6 +256,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         webodmTaskFormLayout.addRow("Node Dashboard:", self.nodeDashboardLabel)
         self.nodeIPLineEdit.connect('textChanged(QString)', self.onNodeAddressChanged)
         self.nodePortSpinBox.connect('valueChanged(int)', self.onNodeAddressChanged)
+        self.nodeTokenLineEdit.connect('editingFinished()', self.onNodeAddressChanged)
         self.updateNodeDashboardLink()
 
         # WebODM parameter tooltips
@@ -399,41 +409,52 @@ class ODMWidget(ScriptedLoadableModuleWidget):
 
         self.launchWebODMTaskButton = qt.QPushButton("Run NodeODM Task With Selected Parameters")
         self.launchWebODMTaskButton.setToolTip(
-            "Uploads the images and queues one reconstruction task on the node.\n"
-            "Uploading can take several minutes for large image sets."
+            "Queues one reconstruction on the node. The photos are uploaded in the background."
         )
         webodmTaskFormLayout.addWidget(self.launchWebODMTaskButton)
         self.launchWebODMTaskButton.setEnabled(True)
-        
-        self.webodmLogTextEdit = qt.QTextEdit()
-        self.webodmLogTextEdit.setReadOnly(True)
-        webodmTaskFormLayout.addRow("Console Log:", self.webodmLogTextEdit)
-        
-        taskControlRow = qt.QHBoxLayout()
-        self.stopMonitoringButton = qt.QPushButton("Stop Monitoring")
-        self.stopMonitoringButton.setEnabled(False)
-        self.stopMonitoringButton.setToolTip(
-            "Stop updating this log. The task keeps running on the node.\n"
-            "Use 'Cancel Task' to actually stop it."
-        )
-        taskControlRow.addWidget(self.stopMonitoringButton)
 
-        self.cancelTaskButton = qt.QPushButton("Cancel Task")
+        # Every job sent from here, on whichever node, until it is taken off the list.
+        self.jobsTable = qt.QTableWidget(0, 3)
+        self.jobsTable.setHorizontalHeaderLabels(["Job", "Node", "State"])
+        self.jobsTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
+        self.jobsTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
+        self.jobsTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self.jobsTable.verticalHeader().setVisible(False)
+        # The name is what tells jobs apart; the other two columns take what they need.
+        self.jobsTable.horizontalHeader().setSectionResizeMode(0, qt.QHeaderView.Stretch)
+        self.jobsTable.horizontalHeader().setSectionResizeMode(1, qt.QHeaderView.ResizeToContents)
+        self.jobsTable.horizontalHeader().setSectionResizeMode(2, qt.QHeaderView.ResizeToContents)
+        self.jobsTable.setMinimumHeight(120)
+        webodmTaskFormLayout.addRow("Jobs:", self.jobsTable)
+
+        taskControlRow = qt.QHBoxLayout()
+        self.cancelTaskButton = qt.QPushButton("Cancel Job")
         self.cancelTaskButton.setEnabled(False)
-        self.cancelTaskButton.setToolTip("Cancel the monitored task on the node itself.")
+        self.cancelTaskButton.setToolTip("Stops the selected job and deletes its files on the node.")
         taskControlRow.addWidget(self.cancelTaskButton)
+
+        self.removeJobButton = qt.QPushButton("Remove From List")
+        self.removeJobButton.setEnabled(False)
+        self.removeJobButton.setToolTip(
+            "Takes the selected finished job off the list. Downloaded results stay where they are;\n"
+            "what a failed job left on the node is deleted."
+        )
+        taskControlRow.addWidget(self.removeJobButton)
         webodmTaskFormLayout.addRow(taskControlRow)
 
-        self.reconnectTaskButton = qt.QPushButton("Reconnect to Task on Node...")
+        self.webodmLogTextEdit = qt.QTextEdit()
+        self.webodmLogTextEdit.setReadOnly(True)
+        self.webodmLogTextEdit.setToolTip("Log of the job selected above.")
+        webodmTaskFormLayout.addRow("Console Log:", self.webodmLogTextEdit)
+
+        self.reconnectTaskButton = qt.QPushButton("Add Task From Node...")
         self.reconnectTaskButton.setToolTip(
-            "Pick up a task that is already on the node - one left behind by 'Stop Monitoring',\n"
-            "or started in an earlier Slicer session - and resume watching it, downloading the\n"
-            "results when it finishes.\n\n"
-            "NodeODM deletes finished tasks after 48 hours by default, so this only reaches\n"
-            "tasks the node still remembers."
+            "Puts a task that is already on the node on the list, for instance one sent from another\n"
+            "Slicer session. Its results are downloaded to the folder chosen above when it finishes."
         )
         webodmTaskFormLayout.addRow(self.reconnectTaskButton)
-        
+
         self.importModelButton = qt.QPushButton("Import Reconstructed Model")
         self.layout.addWidget(self.importModelButton)
         
@@ -461,7 +482,8 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.launchWebODMButton.connect('clicked(bool)', self.onLaunchWebODMClicked)
         self.stopWebODMButton.connect('clicked(bool)', self.onStopNodeClicked)
         self.launchWebODMTaskButton.connect('clicked(bool)', self.onRunWebODMTask)
-        self.stopMonitoringButton.connect('clicked(bool)', self.onStopMonitoring)
+        self.removeJobButton.connect('clicked(bool)', self.onRemoveJobClicked)
+        self.jobsTable.connect('itemSelectionChanged()', self.onJobSelected)
         self.cancelTaskButton.connect('clicked(bool)', self.onCancelTaskClicked)
         self.reconnectTaskButton.connect('clicked(bool)', self.onReconnectTaskClicked)
         self.importModelButton.connect('clicked(bool)', self.onImportModelClicked)
@@ -550,17 +572,25 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         """Create and run a WebODM reconstruction task"""
         self.webODMManager.onRunWebODMTask()
     
-    def onStopMonitoring(self):
-        """Stop monitoring the current task"""
-        self.webODMManager.onStopMonitoring()
+    def onRemoveJobClicked(self):
+        """Take the selected finished job off the list"""
+        self.webODMManager.onRemoveJobClicked()
+
+    def onJobSelected(self):
+        """The console and the job buttons follow the selected job"""
+        self.webODMManager.onJobSelected()
 
     def onCancelTaskClicked(self):
-        """Cancel the monitored task on the node"""
+        """Cancel the selected job on its node"""
         self.webODMManager.onCancelTaskClicked()
 
     def onReconnectTaskClicked(self):
-        """Resume monitoring a task that is already on the node"""
+        """Put a task that is already on the node on the list"""
         self.webODMManager.onReconnectTaskClicked()
+
+    def cleanup(self):
+        if self.webODMManager is not None:
+            self.webODMManager.shutdown()
 
     def sanitizeDatasetName(self, text):
         """
@@ -656,12 +686,19 @@ class ODMWidget(ScriptedLoadableModuleWidget):
     def nodeAddress(self):
         return self.nodeIPLineEdit.text.strip(), self.nodePortSpinBox.value
 
+    def nodeToken(self):
+        return self.nodeTokenLineEdit.text.strip()
+
+    def nodeDescription(self):
+        """The node of the fields above, as ODMLib/jobs.py takes it."""
+        return {"ip": self.nodeIPLineEdit.text.strip(), "port": self.nodePortSpinBox.value, "token": self.nodeToken()}
+
     def nodeResources(self, timeout=2, address=None):
         """(memory installed GB, memory free GB, processors) of the node, or None when it does not answer."""
         try:
             from pyodm import Node
             ip, port = address or self.nodeAddress()
-            info = Node(ip, port, timeout=timeout).info()
+            info = Node(ip, port, self.nodeToken(), timeout=timeout).info()
             return info.total_memory / 2.0 ** 30, info.available_memory / 2.0 ** 30, info.cpu_cores
         except Exception:
             return None
@@ -726,7 +763,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         known = None
         if self._photoSurvey[0]:
             known = {"key": list(self._photoSurvey[0]), "found": self._photoSurvey[1]}
-        request = {"folder": self.imagesFolder(), "ip": ip, "port": port,
+        request = {"folder": self.imagesFolder(), "ip": ip, "port": port, "token": self.nodeToken(),
                    "threads": self.maxConcurrencySpinBox.value,
                    "quality": self.factorComboBoxes["pc-quality"].currentText,
                    "mesh_size": self.factorComboBoxes["mesh-size"].currentText,
@@ -1013,12 +1050,17 @@ class ODMManager:
 
     def __init__(self, widget):
         self.widget = widget
-        self.webodmTask = None
-        self.webodmOutDir = None
-        self.webodmTimer = None
-        self.lastWebODMOutputLineIndex = 0
-        # What the pipeline's checks on camera placement have said during the monitored task.
-        self.placementChecks = []
+        # Every job sent from here (ODMLib/jobs.py), kept across sessions.
+        self.jobsPath = os.path.join(os.path.dirname(slicer.app.slicerUserSettingsFilePath), "ODM", "jobs.json")
+        self.jobs = jobs.after_restart(jobs.load(self.jobsPath))
+        # job id -> (process, "submit" or "fetch", its folder, [output not yet ended by a newline])
+        self.work = {}
+        self.shownJobId = None
+        self.jobTimer = qt.QTimer()
+        self.jobTimer.setInterval(5000)
+        self.jobTimer.connect('timeout()', self.pollJobs)
+        self.showJobs()
+        self._watch()
 
     @staticmethod
     def gpuDeviceGroupArgs(devicePath="/dev/nvidiactl"):
@@ -1154,7 +1196,8 @@ class ODMManager:
         """
         Stop the running NodeODM container on port 3002
         """
-        jobInProgress = (self.webodmTask is not None)
+        jobInProgress = any(job["state"] in jobs.OPEN and job["node"]["ip"] in ("127.0.0.1", "localhost")
+                            and int(job["node"]["port"]) == 3002 for job in self.jobs)
 
         if jobInProgress:
             proceed = slicer.util.confirmYesNoDisplay(
@@ -1184,43 +1227,26 @@ class ODMManager:
             slicer.util.errorDisplay(f"Failed to stop container:\n{str(e)}")
 
     def _updateTaskButtons(self):
-        """
-        Single source of truth for the task buttons: Run is available only when no task
-        is tracked, and the task controls only when one is. Re-enabling Run while a task
-        is still tracked is what let a second click orphan the first task.
-        """
-        hasTask = self.webodmTask is not None
-        self.widget.launchWebODMTaskButton.setEnabled(not hasTask)
-        self.widget.reconnectTaskButton.setEnabled(not hasTask)
-        self.widget.stopMonitoringButton.setEnabled(hasTask)
-        self.widget.cancelTaskButton.setEnabled(hasTask)
+        """Cancel is for a job that is still on its way, Remove for one that is not."""
+        job = self.selectedJob()
+        self.widget.cancelTaskButton.setEnabled(job is not None and job["state"] in jobs.OPEN)
+        self.widget.removeJobButton.setEnabled(job is not None and job["state"] not in jobs.OPEN)
 
     def onRunWebODMTask(self):
         """
         Create and execute a WebODM reconstruction task.
 
-        Run is disabled for the whole call (the upload runs on the UI thread, so clicks
-        would otherwise queue up behind it) and stays disabled afterwards for as long as
-        the created task is still being tracked.
+        Run is disabled while the questions before the upload are asked, so that clicks do
+        not queue up behind them; the upload itself runs in a process of its own.
         """
         self.widget.launchWebODMTaskButton.setEnabled(False)
         try:
             self._runWebODMTask()
         finally:
+            self.widget.launchWebODMTaskButton.setEnabled(True)
             self._updateTaskButtons()
 
     def _runWebODMTask(self):
-        # Slicer tracks exactly one task. Starting another would overwrite webodmTask and
-        # webodmTimer, leaving the previous one running on the node with no way to monitor
-        # or cancel it from here.
-        if self.webodmTask is not None:
-            slicer.util.warningDisplay(
-                "A task is already being monitored.\n\n"
-                "Use 'Cancel Task' to stop it, or 'Stop Monitoring' to leave it running on "
-                "the node, before starting another one."
-            )
-            return
-
         try:
             from pyodm import Node
         except ImportError:
@@ -1230,7 +1256,7 @@ class ODMManager:
         node_ip = self.widget.nodeIPLineEdit.text.strip()
         node_port = self.widget.nodePortSpinBox.value
         try:
-            node = Node(node_ip, node_port)
+            node = Node(node_ip, node_port, self.widget.nodeToken())
         except Exception as e:
             slicer.util.errorDisplay(f"Failed to connect to Node at {node_ip}:{node_port}\n{str(e)}")
             return
@@ -1299,18 +1325,6 @@ class ODMManager:
                 "Is the node running? Use 'Launch NodeODM' above to start it."
             )
             return
-
-        queuedCount = nodeInfo.task_queue_count or 0
-        if queuedCount > 0:
-            proceed = slicer.util.confirmYesNoDisplay(
-                f"This node already has {queuedCount} task(s) running or queued.\n\n"
-                "A new task waits in line behind them, and will just report "
-                "'Queued, Progress: 0%' until they finish.\n\n"
-                f"Review or cancel existing tasks at:\n{dashboardUrl}\n\n"
-                "Queue another task anyway?"
-            )
-            if not proceed:
-                return
 
         # Build parameters from baseline + UI selections
         params = dict(self.widget.baselineParams)
@@ -1406,93 +1420,31 @@ class ODMManager:
         prefix = self.widget.sanitizeDatasetName(self.widget.datasetNameLineEdit.text.strip())
         shortTaskName = self.generateShortTaskName(prefix, params, inputFolder)
 
-        # create_task uploads every file on the UI thread, which for a few hundred images
-        # means minutes of frozen application. Drive a progress dialog from pyodm's
-        # callback so the upload is visibly alive.
-        fileCount = len(files_to_upload)
-        progressDialog = slicer.util.createProgressDialog(
-            windowTitle="Creating NodeODM Task",
-            labelText=f"Uploading {fileCount} file(s) to NodeODM...",
-            maximum=100
-        )
-        progressDialog.setCancelButton(None)
-        progressDialog.show()
-        slicer.app.processEvents()
+        # The upload takes minutes for a few hundred photos. ODMLib/jobs.py does it in a process
+        # of its own, so the next sample can be masked and sent meanwhile.
+        job = jobs.new_job(
+            shortTaskName, self.widget.nodeDescription(), inputFolder,
+            os.path.join(inputFolder, f"WebODM_{shortTaskName}"),
+            record={"node": dashboardUrl, "options": params, "image_count": len(all_images),
+                    "scale_from": self.widget.scaleSetCombo.currentData or None,
+                    "scale_layout": getattr(self.widget, "scaleLayoutUsed", None)})
+        job["_tail"] = [f"Job '{shortTaskName}' is uploading to {dashboardUrl}",
+                        f"  results will download to: {job['output_folder']}",
+                        f"  {scaleNote}"]
+        job["_tail"] += [f"  {note}" for note in (threadNote, memoryNote, diskNote, fitNote) if note]
+        work = tempfile.mkdtemp(prefix="odm_job_")
+        if gcpPath:
+            # The file in the images folder is written again by the next job sent from that folder.
+            files_to_upload[-1] = shutil.copy(gcpPath, os.path.join(work, os.path.basename(gcpPath)))
+        self.jobs.append(job)
+        self.startWork(job, "submit", {
+            "node": job["node"], "files": files_to_upload, "options": params, "name": shortTaskName,
+            # With a scale set, the final cameras are returned as well: the scale check
+            # compares them with the markers (they are not in NodeODM's own list).
+            "outputs": self.RESULT_PATHS_WITH_CAMERAS if gcpPath else []}, work)
+        self.saveJobs()
+        self.showJobs(select=job)
 
-        def onUploadProgress(percent):
-            progressDialog.labelText = f"Uploading {fileCount} file(s) to NodeODM... {percent:.0f}%"
-            progressDialog.setValue(int(percent))
-            slicer.app.processEvents()
-
-        # Report the error only after the progress dialog is down: errorDisplay is modal,
-        # so raising it from the except block would strand the upload dialog behind it.
-        createError = None
-        try:
-            self.webodmTask = node.create_task(
-                files=files_to_upload,
-                options=params,
-                name=shortTaskName,
-                progress_callback=onUploadProgress,
-                # NodeODM's own step after ODM only builds a web point-cloud viewer.
-                skip_post_processing=True,
-                # With a scale set, the final cameras are returned as well: the scale check
-                # compares them with the markers (they are not in NodeODM's own list).
-                outputs=self.RESULT_PATHS_WITH_CAMERAS if gcpPath else []
-            )
-        except Exception as e:
-            createError = e
-        finally:
-            progressDialog.close()
-            slicer.app.processEvents()
-
-        if createError is not None:
-            slicer.util.errorDisplay(f"Task creation failed:\n{str(createError)}")
-            return
-
-        slicer.util.infoDisplay(
-            f"Task '{shortTaskName}' created successfully. Monitoring progress...",
-            autoCloseMsec=3000
-        )
-
-        # Path only -- the folder is created at download time. Creating it here left an
-        # empty WebODM_<name> folder behind whenever a task was never downloaded (Stop
-        # Monitoring, a failure, a Slicer restart), which then looked like output and
-        # sent 'Import Reconstructed Model' hunting for an odm_texturing that never came.
-        self.webodmOutDir = os.path.join(inputFolder, f"WebODM_{shortTaskName}")
-
-        self.widget.webodmLogTextEdit.clear()
-        self.widget.webodmLogTextEdit.append(f"Task '{shortTaskName}' queued on {dashboardUrl}")
-        self.widget.webodmLogTextEdit.append(f"  node task UUID: {self.webodmTask.uuid}")
-        self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
-        self.widget.webodmLogTextEdit.append(f"  {scaleNote}")
-        for note in (threadNote, memoryNote, diskNote, fitNote):
-            if note:
-                self.widget.webodmLogTextEdit.append(f"  {note}")
-
-        recordPath = self.writeTaskRecord(
-            inputFolder, shortTaskName, dashboardUrl, params, len(all_images),
-            scaleFrom=self.widget.scaleSetCombo.currentData or None,
-            scaleLayout=getattr(self.widget, "scaleLayoutUsed", None))
-        if recordPath:
-            self.widget.webodmLogTextEdit.append(f"  task record: {recordPath}")
-
-        self.lastWebODMOutputLineIndex = 0
-        # What the pipeline's checks on camera placement have said during the monitored task.
-        self.placementChecks = []
-
-        if self.webodmTimer:
-            self.webodmTimer.stop()
-            self.webodmTimer.deleteLater()
-
-        self.webodmTimer = qt.QTimer()
-        self.webodmTimer.setInterval(5000)
-        self.webodmTimer.timeout.connect(self.checkWebODMTaskStatus)
-        self.webodmTimer.start()
-        
-        # Enable save button if it exists (currently commented out in UI)
-        if hasattr(self.widget, 'saveTaskButton') and self.widget.saveTaskButton:
-            self.widget.saveTaskButton.enabled = True
-    
     def uniqueTaskName(self, inputFolder, name):
         """
         Make sure the name is not already spoken for on disk.
@@ -1531,93 +1483,326 @@ class ODMManager:
         name = f"{basePrefix}_{shortHash}_{stamp}"
         return self.uniqueTaskName(inputFolder, name) if inputFolder else name
 
-    def onStopMonitoring(self):
-        """
-        Stop monitoring the current task (task continues on server)
-        """
-        self._stopMonitoringTimer()
-        self.webodmTask = None
-        self._updateTaskButtons()
-        self.widget.webodmLogTextEdit.append(
-            "Stopped monitoring. The task is still running on the node -- see "
-            f"{self.widget.nodeDashboardUrl()} to follow or cancel it."
-        )
+    # ------------------------------------------------------------------ jobs
+    def job(self, jobId):
+        for job in self.jobs:
+            if job["id"] == jobId:
+                return job
+        return None
 
-    def _stopMonitoringTimer(self):
-        if self.webodmTimer:
-            self.webodmTimer.stop()
-            self.webodmTimer.deleteLater()
-            self.webodmTimer = None
+    def selectedJob(self):
+        return self.job(self.shownJobId) if self.shownJobId else None
+
+    def saveJobs(self):
+        try:
+            jobs.save(self.jobsPath, self.jobs)
+        except Exception as e:
+            self.widget.webodmLogTextEdit.append(f"(the job list could not be saved: {e})")
+
+    def showJobs(self, select=None):
+        """Bring the table in line with the list; `select` makes that job the selected one."""
+        table = self.widget.jobsTable
+        if select is not None:
+            self.shownJobId = select["id"]
+        blocked = table.blockSignals(True)
+        try:
+            table.setRowCount(len(self.jobs))
+            for row, job in enumerate(self.jobs):
+                for column, text in enumerate((job["name"], jobs.node_text(job["node"]), jobs.state_text(job))):
+                    item = table.item(row, column)
+                    if item is None:
+                        item = qt.QTableWidgetItem()
+                        table.setItem(row, column, item)
+                    if item.text() != text:
+                        item.setText(text)
+                        item.setToolTip(text)
+            rows = [row for row, job in enumerate(self.jobs) if job["id"] == self.shownJobId]
+            if rows:
+                if table.currentRow() != rows[0]:
+                    table.selectRow(rows[0])
+            else:
+                self.shownJobId = None
+                table.clearSelection()
+        finally:
+            table.blockSignals(blocked)
+        if select is not None or not rows:
+            self.showConsole()
+        self._updateTaskButtons()
+
+    def onJobSelected(self):
+        row = self.widget.jobsTable.currentRow()
+        chosen = self.jobs[row]["id"] if 0 <= row < len(self.jobs) and self.widget.jobsTable.selectedItems() else None
+        if chosen != self.shownJobId:
+            self.shownJobId = chosen
+            self.showConsole()
+        self._updateTaskButtons()
+
+    def showConsole(self):
+        """The console holds the log of the selected job."""
+        job = self.selectedJob()
+        self.widget.webodmLogTextEdit.setPlainText("\n".join(job.get("_tail", [])) if job else "")
+        self._consoleToEnd()
+
+    def _consoleToEnd(self):
+        cursor = self.widget.webodmLogTextEdit.textCursor()
+        cursor.movePosition(qt.QTextCursor.End)
+        self.widget.webodmLogTextEdit.setTextCursor(cursor)
+        self.widget.webodmLogTextEdit.ensureCursorVisible()
+
+    def log(self, job, text):
+        """Add to a job's log; it is on the console when that job is the selected one."""
+        lines = text.split("\n")
+        tail = job.setdefault("_tail", [])
+        tail.extend(lines)
+        # A long task prints 100,000+ lines, and a text box that long freezes Slicer.
+        if len(tail) > 500:
+            del tail[:len(tail) - 500]
+        if job["id"] == self.shownJobId:
+            self.widget.webodmLogTextEdit.append(text)
+            self._consoleToEnd()
+
+    def _watch(self):
+        """The timer runs for as long as a job is on its way."""
+        wanted = any(job["state"] in jobs.OPEN for job in self.jobs)
+        if wanted and not self.jobTimer.isActive():
+            self.jobTimer.start()
+        elif not wanted and self.jobTimer.isActive():
+            self.jobTimer.stop()
+
+    def shutdown(self):
+        """The panel goes away: an upload or download under way goes with it."""
+        self.jobTimer.stop()
+        for jobId in list(self.work):
+            process, kind, work, unusedRest = self.work.pop(jobId)
+            process.kill()
+            process.waitForFinished(2000)
+            shutil.rmtree(work, ignore_errors=True)
+        self.jobs = jobs.after_restart(self.jobs)
+        self.saveJobs()
+
+    # ------------------------------------------------------------------ upload and download
+    def startWork(self, job, kind, request, work=None):
+        """Run ODMLib/jobs.py `kind` for the job, in a process of its own."""
+        work = work or tempfile.mkdtemp(prefix="odm_job_")
+        requestPath = os.path.join(work, "request.json")
+        with open(requestPath, "w") as f:
+            json.dump(request, f)
+        process = qt.QProcess()
+        jobId = job["id"]
+        self.work[jobId] = (process, kind, work, [""])
+        job["_said"] = {}
+        process.connect('readyReadStandardOutput()', lambda jobId=jobId: self.onWorkOutput(jobId))
+        process.connect('finished(int,QProcess::ExitStatus)',
+                        lambda unusedCode, unusedStatus, jobId=jobId: self.onWorkFinished(jobId))
+        process.connect('errorOccurred(QProcess::ProcessError)',
+                        lambda unusedError, jobId=jobId: self.onWorkFinished(jobId, started=False))
+        process.start(sys.executable, [jobs.__file__, kind, requestPath])
+        self._watch()
+
+    def onWorkOutput(self, jobId, show=True):
+        entry, job = self.work.get(jobId), self.job(jobId)
+        if entry is None:
+            return
+        process, unusedKind, unusedWork, rest = entry
+        text = rest[0] + bytes(process.readAllStandardOutput().data()).decode(errors="replace")
+        lines = text.split("\n")
+        rest[0] = lines.pop()
+        if job is None:
+            return
+        for line in lines:
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            job["_said"].update(said)
+            if "progress" in said and job["state"] in (jobs.UPLOADING, jobs.DOWNLOADING):
+                job["progress"] = said["progress"]
+        if show:
+            self.showJobs()
+
+    def onWorkFinished(self, jobId, started=True):
+        if jobId not in self.work:
+            return                                        # already dealt with (a process that is killed reports twice)
+        self.onWorkOutput(jobId, show=False)
+        process, kind, work, unusedRest = self.work.pop(jobId)
+        process.deleteLater()
+        shutil.rmtree(work, ignore_errors=True)
+        job = self.job(jobId)
+        if job is None:
+            return
+        said = job.pop("_said", {})
+        why = said.get("error") or ("it could not be started" if not started else "it stopped without an answer")
+        if job["state"] == jobs.CANCELED:
+            pass
+        elif kind == "submit":
+            if said.get("uuid"):
+                job.update(uuid=said["uuid"], state=jobs.QUEUED, progress=0, note="")
+                self.log(job, f"Uploaded. Node task UUID: {job['uuid']}")
+                recordPath = self.writeTaskRecord(job)
+                if recordPath:
+                    self.log(job, f"  task record: {recordPath}")
+            else:
+                job.update(state=jobs.FAILED, note=f"upload failed: {why}")
+                self.log(job, f"Upload failed: {why}")
+        elif said.get("model"):
+            job.update(state=jobs.DONE, progress=100, note="" if said.get("removed") else "still on the node")
+            self.log(job, f"Results are in {job['output_folder']}")
+            if said.get("removed"):
+                self.log(job, "Removed from the node.")
+            self.checkScale(job["output_folder"], job)
+        else:
+            # The results are still on the node, so the download is tried again when the node is asked next.
+            job["_fetches"] = job.get("_fetches", 0) + 1
+            if job["_fetches"] < 3:
+                job.update(state=jobs.RUNNING, note="download failed, trying again")
+            else:
+                job.update(state=jobs.FAILED, note=f"download failed: {why}")
+            self.log(job, f"Download failed: {why}")
+        self.saveJobs()
+        self.showJobs()
+        self._watch()
+
+    def pollJobs(self):
+        """Ask the nodes about the jobs they have; start the download of one that has finished."""
+        silent = set()
+        for job in list(self.jobs):
+            if job["state"] not in jobs.ON_NODE or job["id"] in self.work:
+                continue
+            where = jobs.node_text(job["node"])
+            if where in silent:
+                job["note"] = "node not answering"
+                continue
+            try:
+                info = jobs.task_info(job["node"], job["uuid"], timeout=3)
+                if info["state"] != jobs.QUEUED:
+                    # One task runs at a time on a node, so its log is the only one that grows.
+                    self._collectOutput(job)
+            except jobs.NodeSilent:
+                silent.add(where)
+                job["note"] = "node not answering"
+                continue
+            except jobs.NodeError as e:
+                job.update(state=jobs.FAILED, note=f"the node no longer has it ({e})")
+                self.log(job, f"The node at {where} no longer has this task: {e}")
+                continue
+            if job["note"] == "node not answering":
+                job["note"] = ""
+            job["progress"] = info["progress"]
+            if info["state"] in (jobs.QUEUED, jobs.RUNNING):
+                if job["state"] != info["state"]:
+                    self.log(job, "Running on the node." if info["state"] == jobs.RUNNING else "Queued on the node.")
+                job["state"] = info["state"]
+            elif info["state"] == jobs.DONE:
+                self._reportPlacementChecks(job)
+                self.log(job, f"Finished on the node. Downloading the results to {job['output_folder']} ...")
+                job.update(state=jobs.DOWNLOADING, progress=0)
+                self.startWork(job, "fetch", {"node": job["node"], "uuid": job["uuid"],
+                                              "out": job["output_folder"], "remove": True})
+            elif info["state"] == jobs.FAILED:
+                self._reportPlacementChecks(job)
+                job.update(state=jobs.FAILED, note=info["error"] or "see the log")
+                self.log(job, "Failed on the node" + (f": {info['error']}" if info["error"] else "."))
+            else:
+                job.update(state=jobs.CANCELED, note="on the node")
+                self.log(job, "Canceled on the node.")
+        self.saveJobs()
+        self.showJobs()
+        self._watch()
+
+    def _collectOutput(self, job):
+        """Add what the task has printed since it was last asked to the job's log."""
+        lines = jobs.task_info(job["node"], job["uuid"], from_line=job.get("_line", 0), timeout=15)["lines"] or []
+        if lines:
+            job["_line"] = job.get("_line", 0) + len(lines)
+            self._collectPlacementChecks(job, lines)
+            if len(lines) > 500:
+                self.log(job, f"... {len(lines) - 500} earlier lines not shown ...")
+            self.log(job, "\n".join(lines[-500:]))
 
     def onCancelTaskClicked(self):
-        """
-        Cancel the monitored task on the node itself (unlike Stop Monitoring,
-        which only stops Slicer from watching it).
-        """
-        if not self.webodmTask:
-            slicer.util.infoDisplay("No task is currently being monitored.")
+        """Stop the selected job and delete what it has on the node."""
+        job = self.selectedJob()
+        if job is None or job["state"] not in jobs.OPEN:
             return
-
         if not slicer.util.confirmYesNoDisplay(
-            "Cancel the monitored task on the node?\n\nThis cannot be undone."
-        ):
+                f"Cancel '{job['name']}'?\n\nIts files on the node are deleted."):
             return
-
+        entry = self.work.get(job["id"])
         try:
-            self.webodmTask.cancel()
-        except Exception as e:
+            if job.get("uuid"):
+                if job["state"] in jobs.ON_NODE:
+                    jobs.task_cancel(job["node"], job["uuid"])
+                jobs.task_remove(job["node"], job["uuid"])
+        except jobs.NodeSilent as e:
             slicer.util.warningDisplay(
-                f"Failed to cancel the task:\n{str(e)}\n\n"
-                f"You can also cancel it at {self.widget.nodeDashboardUrl()}"
-            )
+                f"The node at {jobs.node_text(job['node'])} does not answer, so the job is still on it.\n\n{e}")
             return
+        except jobs.NodeError:
+            pass                                          # the node no longer has it
+        job.update(state=jobs.CANCELED, note="")
+        if entry is not None:
+            entry[0].kill()                               # onWorkFinished clears up
+        self.log(job, "Canceled.")
+        self.saveJobs()
+        self.showJobs()
+        self._watch()
 
-        self.widget.webodmLogTextEdit.append("Task canceled on the node.")
-        self._stopMonitoringTimer()
-        self.webodmTask = None
-        self._updateTaskButtons()
+    def onRemoveJobClicked(self):
+        """Take the selected finished job off the list; what it still has on the node is deleted."""
+        job = self.selectedJob()
+        if job is None or job["state"] in jobs.OPEN:
+            return
+        if job.get("uuid") and (job["state"] != jobs.DONE or job.get("note")):
+            try:
+                jobs.task_remove(job["node"], job["uuid"])
+            except (jobs.NodeSilent, jobs.NodeError):
+                pass                                      # nothing left there, or nothing to be done about it now
+        self.jobs.remove(job)
+        self.shownJobId = None
+        self.saveJobs()
+        self.showJobs()
 
     def taskRecordPath(self, inputFolder, taskName):
         """The record sits beside the results: WebODM_<name>.json next to WebODM_<name>/."""
         return os.path.join(inputFolder, f"WebODM_{taskName}.json")
 
-    def writeTaskRecord(self, inputFolder, taskName, dashboardUrl, params, imageCount, scaleFrom=None,
-                        scaleLayout=None):
+    def writeTaskRecord(self, job):
         """
-        Write down the tie between this folder and the node's task.
+        Write down the tie between the images folder and the node's task.
 
         The node's UUID is the only identifier that is unique by construction, but it
-        lives only on the node -- which forgets finished tasks after 48h by default. The
-        record is what survives that, plus Stop Monitoring and Slicer restarts, and it
-        makes an images folder self-describing: one .json per job submitted from it,
-        sitting next to the results folder it will produce.
+        lives only on the node, and the task is removed from the node once its results
+        are here. The record is what stays, and it makes an images folder
+        self-describing: one .json per job submitted from it, sitting next to the
+        results folder it will produce.
         """
-        import datetime
+        details = job.get("record") or {}
+        layout = details.get("scale_layout") or {}
         record = {
-            "uuid": self.webodmTask.uuid,
-            "name": taskName,
-            "node": dashboardUrl,
-            "created": datetime.datetime.now().isoformat(timespec="seconds"),
-            "images_folder": inputFolder,
-            "image_count": imageCount,
-            "output_folder": f"WebODM_{taskName}",
-            "options": params,
-            "scale_from": scaleFrom,
+            "uuid": job["uuid"],
+            "name": job["name"],
+            "node": details.get("node"),
+            "created": job["created"],
+            "images_folder": job["images_folder"],
+            "image_count": details.get("image_count"),
+            "output_folder": os.path.basename(job["output_folder"]),
+            "options": details.get("options"),
+            "scale_from": details.get("scale_from"),
             # marker positions (mm) the GCP file was written from, and which of them are sticks
-            "scale_layout": (scaleLayout or {}).get("layout"),
-            "scale_sticks": (scaleLayout or {}).get("sticks"),
+            "scale_layout": layout.get("layout"),
+            "scale_sticks": layout.get("sticks"),
         }
-        path = self.taskRecordPath(inputFolder, taskName)
+        path = self.taskRecordPath(job["images_folder"], job["name"])
         try:
             with open(path, "w") as f:
                 json.dump(record, f, indent=2, sort_keys=True)
         except Exception as e:
             # A record is a convenience; never fail a live task over it.
-            self.widget.webodmLogTextEdit.append(f"  (could not write task record: {e})")
+            self.log(job, f"  (could not write task record: {e})")
             return None
         return path
 
-    def checkScale(self, outDir):
+    def checkScale(self, outDir, job=None):
         """
         Compare the finished cameras with the markers the model was scaled from: size,
         height and handedness (ODMLib/scalecheck.py). The result goes into the log and the
@@ -1632,13 +1817,13 @@ class ODMManager:
         layout, setName = record.get("scale_layout"), record.get("scale_from")
         if not layout or not setName:
             return
-        log = self.widget.webodmLogTextEdit
+        say = (lambda text: self.log(job, text)) if job is not None else self.widget.webodmLogTextEdit.append
         try:
             setFolder = scale.find_sets(os.path.dirname(outDir)).get(setName)
             markers = scale.saved_markers(setFolder) if setFolder else None
             camerasPath = os.path.join(outDir, self.CAMERAS_FILE)
             if not markers or not os.path.isfile(camerasPath):
-                log.append("Scale check not possible: "
+                say("Scale check not possible: "
                            + ("the final cameras are not in the results." if markers else
                               f"the markers of '{setName}' are no longer in the images folder."))
                 return
@@ -1646,15 +1831,15 @@ class ODMManager:
             result = scalecheck.check(markers.get("images", {}), layout,
                                       scalecheck.read_reconstruction(camerasPath), list(sticks), sticks)
         except Exception as e:
-            log.append(f"Scale check not possible: {e}")
+            say(f"Scale check not possible: {e}")
             return
-        log.append(result["message"])
+        say(result["message"])
         record["scale_check"] = result
         try:
             with open(recordPath, "w") as f:
                 json.dump(record, f, indent=2, sort_keys=True)
         except Exception as e:
-            log.append(f"  (could not write the scale check to the task record: {e})")
+            say(f"  (could not write the scale check to the task record: {e})")
         if result["status"] == scalecheck.FAILED:
             slicer.util.warningDisplay(
                 f"{result['message']}\n\nThe model does not agree with the scale markers of '{setName}'. "
@@ -1700,12 +1885,6 @@ class ODMManager:
         or started in an earlier Slicer session -- and resume monitoring it, so its
         results can still be downloaded.
         """
-        if self.webodmTask is not None:
-            slicer.util.warningDisplay(
-                "A task is already being monitored.\n\nUse 'Stop Monitoring' first."
-            )
-            return
-
         inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay(
@@ -1720,7 +1899,8 @@ class ODMManager:
             return
 
         dashboardUrl = self.widget.nodeDashboardUrl()
-        node = Node(self.widget.nodeIPLineEdit.text.strip(), self.widget.nodePortSpinBox.value)
+        node = Node(self.widget.nodeIPLineEdit.text.strip(), self.widget.nodePortSpinBox.value,
+                    self.widget.nodeToken())
 
         try:
             entries = node.get('/task/list') or []
@@ -1771,11 +1951,14 @@ class ODMManager:
         if not chosen or chosen not in labels:
             return
 
-        self.attachToTask(node, tasks[labels.index(chosen)], inputFolder, dashboardUrl, records)
+        self.attachToTask(tasks[labels.index(chosen)], inputFolder, dashboardUrl, records)
 
-    def attachToTask(self, node, info, inputFolder, dashboardUrl, records=None):
-        """Resume monitoring an existing node task and route its results to disk."""
-        self.webodmTask = node.get_task(info.uuid)
+    def attachToTask(self, info, inputFolder, dashboardUrl, records=None):
+        """Put a task that is already on the node on the list and route its results to disk."""
+        known = [job for job in self.jobs if job.get("uuid") == info.uuid]
+        if known:
+            self.showJobs(select=known[0])
+            return
 
         # A record written when we submitted the task is authoritative about where its
         # results belong. Failing that, fall back to the task name (which is what names
@@ -1786,128 +1969,44 @@ class ODMManager:
             folderKey = record["output_folder"][len("WebODM_"):]
         else:
             folderKey = info.name or f"task_{info.uuid[:8]}"
-        self.webodmOutDir = os.path.join(inputFolder, f"WebODM_{folderKey}")
+        job = jobs.new_job(folderKey, self.widget.nodeDescription(), inputFolder,
+                           os.path.join(inputFolder, f"WebODM_{folderKey}"))
+        job.update(uuid=info.uuid, state=jobs.QUEUED)
+        job["_tail"] = [f"'{folderKey}' on {dashboardUrl}", f"  node task UUID: {info.uuid}",
+                        f"  results will download to: {job['output_folder']}"]
+        self.jobs.append(job)
+        self.saveJobs()
+        self.showJobs(select=job)
+        # Ask now rather than at the next tick: a task that has already finished is downloaded at once.
+        self.pollJobs()
 
-        self.widget.webodmLogTextEdit.clear()
-        self.widget.webodmLogTextEdit.append(f"Reconnected to '{folderKey}' on {dashboardUrl}")
-        self.widget.webodmLogTextEdit.append(f"  node task UUID: {info.uuid}")
-        self.widget.webodmLogTextEdit.append(f"  results will download to: {self.webodmOutDir}")
-
-        self.lastWebODMOutputLineIndex = 0
-        # What the pipeline's checks on camera placement have said during the monitored task.
-        self.placementChecks = []
-        self._stopMonitoringTimer()
-        self.webodmTimer = qt.QTimer()
-        self.webodmTimer.setInterval(5000)
-        self.webodmTimer.timeout.connect(self.checkWebODMTaskStatus)
-        self.webodmTimer.start()
-        self._updateTaskButtons()
-
-        # Poll once now rather than making the user wait for the first tick -- and if the
-        # task already finished, this downloads it immediately.
-        self.checkWebODMTaskStatus()
-
-    def queuedTaskCount(self):
-        """
-        How many tasks are QUEUED or RUNNING on the node (this one included), or None if
-        it can't be asked. Used to explain a task sitting at 'Queued, Progress: 0%'.
-        """
-        try:
-            from pyodm import Node
-            node = Node(self.widget.nodeIPLineEdit.text.strip(), self.widget.nodePortSpinBox.value)
-            return node.info().task_queue_count
-        except Exception:
-            return None
-
-    def checkWebODMTaskStatus(self):
-        """
-        Poll the WebODM task for status and output updates
-        """
-        if not self.webodmTask:
-            return
-        try:
-            info = self.webodmTask.info(with_output=self.lastWebODMOutputLineIndex)
-        except Exception as e:
-            self.widget.webodmLogTextEdit.append(f"Error retrieving task info: {str(e)}")
-            slicer.app.processEvents()
-            return
-
-        newLines = info.output or []
-        if len(newLines) > 0:
-            # A reconnect starts from line 0 and a long task has 100k+ lines: appending them
-            # one by one re-lays out the text box each time and freezes Slicer. Show only the
-            # tail, in a single append.
-            maxLines = 500
-            if len(newLines) > maxLines:
-                self.widget.webodmLogTextEdit.append(f"... {len(newLines) - maxLines} earlier lines not shown ...")
-            self.widget.webodmLogTextEdit.append("\n".join(newLines[-maxLines:]))
-            self.lastWebODMOutputLineIndex += len(newLines)
-            self._collectPlacementChecks(newLines)
-
-        statusLine = f"Status: {info.status.name}, Progress: {info.progress}%"
-        if info.status.name.lower() == "queued":
-            # "Queued, 0%" on its own reads as a hang. Say what it is waiting behind.
-            # NodeODM counts QUEUED+RUNNING including this task, so drop it to get the
-            # number actually ahead.
-            totalCount = self.queuedTaskCount()
-            if totalCount is not None and totalCount > 1:
-                statusLine += (
-                    f" -- {totalCount - 1} task(s) ahead of yours on this node. "
-                    f"See {self.widget.nodeDashboardUrl()}"
-                )
-        self.widget.webodmLogTextEdit.append(statusLine)
-        cursor = self.widget.webodmLogTextEdit.textCursor()
-        cursor.movePosition(qt.QTextCursor.End)
-        self.widget.webodmLogTextEdit.setTextCursor(cursor)
-        self.widget.webodmLogTextEdit.ensureCursorVisible()
-        slicer.app.processEvents()
-
-        if info.status.name.lower() == "completed":
-            self._reportPlacementChecks()
-            self.widget.webodmLogTextEdit.append(f"Task completed! Downloading results to {self.webodmOutDir} ...")
-            slicer.app.processEvents()
-            try:
-                os.makedirs(self.webodmOutDir, exist_ok=True)
-                self.webodmTask.download_assets(self.webodmOutDir)
-                slicer.util.infoDisplay(f"Results downloaded to:\n{self.webodmOutDir}")
-            except Exception as e:
-                slicer.util.warningDisplay(f"Download failed: {str(e)}")
-            else:
-                self.checkScale(self.webodmOutDir)
-
-            self._stopMonitoringTimer()
-            self.webodmTask = None
-            self._updateTaskButtons()
-        elif info.status.name.lower() in ["failed", "canceled"]:
-            self._reportPlacementChecks()
-            self.widget.webodmLogTextEdit.append("Task failed or canceled. Stopping.")
-            slicer.app.processEvents()
-            self._stopMonitoringTimer()
-            self.webodmTask = None
-            self._updateTaskButtons()
-
-    def _collectPlacementChecks(self, lines):
+    def _collectPlacementChecks(self, job, lines):
         """
         Keep what the pipeline's checks print: on camera placement (mirror guard, block
         join, pose guard), which say whether the model can be trusted, and on the graphics
         card, which says when a task ran on the processor. They are otherwise lost among
         tens of thousands of log lines.
         """
+        checks = job.setdefault("_checks", [])
         for line in lines:
             for tag in ("[mirror guard]", "[block join]", "[pose guard]", "[gpu check]"):
                 at = line.find(tag)
-                if at >= 0 and line[at:].strip() not in self.placementChecks:
-                    self.placementChecks.append(line[at:].strip())
+                if at >= 0 and line[at:].strip() not in checks:
+                    checks.append(line[at:].strip())
 
-    def _reportPlacementChecks(self):
-        if self.placementChecks:
-            self.widget.webodmLogTextEdit.append(
-                "Checks on camera placement:\n  " + "\n  ".join(self.placementChecks))
+    def _reportPlacementChecks(self, job):
+        if job.get("_checks"):
+            self.log(job, "Checks on camera placement:\n  " + "\n  ".join(job["_checks"]))
 
     def onImportModelClicked(self):
         """
         Import the reconstructed 3D model (OBJ) into Slicer
         """
+        job = self.selectedJob()
+        if job is not None and job["state"] == jobs.DONE and jobs.model_file(job["output_folder"]):
+            self._importModel(jobs.model_file(job["output_folder"]))
+            return
+
         inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay("No input folder selected.")
@@ -1941,7 +2040,9 @@ class ODMManager:
             slicer.util.errorDisplay("No .obj file found in odm_texturing.")
             return
 
-        obj_path = os.path.join(odm_texturing, obj_files[0])
+        self._importModel(os.path.join(odm_texturing, obj_files[0]))
+
+    def _importModel(self, obj_path):
         slicer.util.infoDisplay(f"Importing model from:\n{obj_path}")
 
         try:

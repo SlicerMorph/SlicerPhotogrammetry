@@ -64,6 +64,7 @@ M_CROP = "SlicerPhotogrammetry object crop"
 M_GPU = "SlicerPhotogrammetry gpu check"
 M_TASK = "SlicerPhotogrammetry task options"
 M_FIT = "SlicerPhotogrammetry fit budget"
+M_KEEP = "SlicerPhotogrammetry results only"
 
 # File in the mount folder -> (where the container sees it, text it must contain).
 FILES = {
@@ -88,6 +89,8 @@ FILES = {
     "mvstex.py": (f"{_STAGES}/mvstex.py", [M_FUSION, M_FIT]),
     "fusemem.py": (f"{_OPENDM}/fusemem.py", ["def texture_threads", "def wanted"]),
     "threadcap.py": (f"{_OPENDM}/threadcap.py", ["def dense_threads", "def undistort_workers"]),
+    "run.py": ("/code/run.py", [M_KEEP]),
+    "keepresults.py": (f"{_OPENDM}/keepresults.py", ["def clean"]),
 }
 
 # Switches the copies read from the container's environment.
@@ -101,6 +104,8 @@ ENVIRONMENT = {
     "ODM_MESH_FACE_FRACTION": "0.5",
     # Features outside the masks are dropped where they are detected.
     "ODM_MASK_FEATURES": "1",
+    # Once a run has ended without error its working files are deleted on the node; the model stays.
+    "ODM_KEEP_RESULTS_ONLY": "1",
 }
 
 # Task options that belong to the pipeline rather than to the user's choices.
@@ -225,6 +230,9 @@ def build(folder, image=IMAGE):
         # /code/opendm/config.py
         ("task options of the module's own", "taskoptions_patch.py", [s("config.py"), image],
          s("config.py"), [M_TASK]),
+        # /code/run.py
+        ("only the results kept after a finished run", "keepresults_patch.py", [s("keep"), image],
+         s("keep", "run.py"), [M_KEEP]),
     ]
     for what, generator, arguments, output, markers in steps:
         ok, printed = _run_generator(generator, *arguments)
@@ -251,6 +259,7 @@ def build(folder, image=IMAGE):
         "export_openmvs.py": s("crop", "export_openmvs.py"), "objectcrop.py": s("crop", "objectcrop.py"),
         "gpu.py": s("gpu.py"), "config.py": s("config.py"),
         "fusemem.py": s("mem", "fusemem.py"), "threadcap.py": s("dense", "threadcap.py"),
+        "run.py": s("keep", "run.py"), "keepresults.py": s("keep", "keepresults.py"),
     }
     problem = None
     try:

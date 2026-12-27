@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import sys
+import urllib.parse
 import urllib.request
 
 if __name__ == "__main__":
@@ -30,10 +31,11 @@ ALARM = "color: #c0392b; font-weight: bold;"
 SEARCH_SECONDS = 5      # a folder that takes longer to list is not a folder of masked images
 
 
-def node_resources(ip, port, timeout=2):
+def node_resources(ip, port, timeout=2, token=""):
     """(memory installed GB, memory free GB, processors) of the node, or None when it does not answer."""
     try:
-        with urllib.request.urlopen("http://%s:%s/info" % (ip, port), timeout=timeout) as answer:
+        query = "?token=" + urllib.parse.quote(token) if token else ""
+        with urllib.request.urlopen("http://%s:%s/info%s" % (ip, port, query), timeout=timeout) as answer:
             info = json.loads(answer.read().decode())
         return info["totalMemory"] / 2.0 ** 30, info["availableMemory"] / 2.0 ** 30, info.get("cpuCores")
     except Exception:
@@ -78,7 +80,7 @@ def run(request):
     tips = ["", "", ""]
     limits = key = found = None
     try:
-        resources = node_resources(request["ip"], request["port"])
+        resources = node_resources(request["ip"], request["port"], token=request.get("token") or "")
         installed, free = (resources[0], resources[1]) if resources else (None, None)
         disk_free, where = node_disk_free(request["ip"], request["port"])
         if request.get("limits") is not None:
