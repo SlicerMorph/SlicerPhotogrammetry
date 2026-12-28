@@ -468,18 +468,24 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # ------------------------------------------------------------------ model
     def fillDevices(self):
-        self.deviceCombo.clear()
+        # Without signals: a change of device loads the model, and loading the model fills this
+        # list when torch has just been installed, so each would call the other without end.
+        blocked = self.deviceCombo.blockSignals(True)
         try:
-            import torch
-            if torch.cuda.is_available():
-                for i in range(torch.cuda.device_count()):
-                    p = torch.cuda.get_device_properties(i)
-                    self.deviceCombo.addItem(f"cuda:{i}  {p.name} ({p.total_memory // 2**30} GB)", f"cuda:{i}")
-        except ImportError:
-            pass
-        self.deviceCombo.addItem("cpu (slow)", "cpu")
-        self.deviceCombo.setCurrentIndex(max(0, self.deviceCombo.findData(engine.best_device()
-                                                                           if self.deviceCombo.count > 1 else "cpu")))
+            self.deviceCombo.clear()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    for i in range(torch.cuda.device_count()):
+                        p = torch.cuda.get_device_properties(i)
+                        self.deviceCombo.addItem(f"cuda:{i}  {p.name} ({p.total_memory // 2**30} GB)", f"cuda:{i}")
+            except ImportError:
+                pass
+            self.deviceCombo.addItem("cpu (slow)", "cpu")
+            self.deviceCombo.setCurrentIndex(max(0, self.deviceCombo.findData(
+                engine.best_device() if self.deviceCombo.count > 1 else "cpu")))
+        finally:
+            self.deviceCombo.blockSignals(blocked)
 
     def device(self):
         return self.deviceCombo.currentData or "cpu"
@@ -503,8 +509,12 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     key = (label, device)
                 ckpt = self.logic.ensureCheckpoint(label)
                 slicer.util.showStatusMessage(f"Loading {label} ...")
-                cache.clear()  # keep one model in GPU memory
-                cache[key] = (engine.SeedPredictor(label, ckpt, device), ckpt)
+                try:
+                    cache.clear()  # keep one model in GPU memory
+                    cache[key] = (engine.SeedPredictor(label, ckpt, device), ckpt)
+                finally:
+                    # the status bar keeps a message until it is replaced, also when loading fails
+                    slicer.util.showStatusMessage("")
         if key not in cache:
             return False
         predictor, ckpt = cache[key]
@@ -1097,7 +1107,57 @@ class ImageMaskingLogic(ScriptedLoadableModuleLogic):
 
     SAM2_ARCHIVE = "https://github.com/facebookresearch/sam2/archive/refs/heads/main.zip"
 
+    @staticmethod
+    def installedVersions():
+        """{distribution name: version} of every Python package installed for Slicer."""
+        import importlib.metadata as metadata
+        versions = {}
+        for dist in metadata.distributions():
+            name = dist.metadata["Name"] if dist.metadata else None
+            if name:
+                versions[name] = dist.version
+        return versions
+
+    @classmethod
+    def replacedInUse(cls, before):
+        """Packages an install replaced with another version while this session has them loaded:
+        [(name, version before, version now)]. The session keeps the old code in memory and finds
+        the new files on disk, so nothing that imports such a package afterwards can be relied on
+        (a first install of SAM 2 replaces numpy this way)."""
+        import importlib.metadata as metadata
+        after = cls.installedVersions()
+        changed = {name: (old, after[name]) for name, old in before.items()
+                   if name in after and after[name] != old}
+        if not changed:
+            return []
+        modules = {name: [name.replace("-", "_")] for name in changed}
+        try:
+            for module, names in metadata.packages_distributions().items():
+                for name in names:
+                    if name in changed:
+                        modules[name].append(module)
+        except AttributeError:  # Python older than 3.10
+            pass
+        return sorted((name, old, new) for name, (old, new) in changed.items()
+                      if any(m in sys.modules for m in modules[name]))
+
+    @staticmethod
+    def askRestart():
+        """True if this session cannot load SAM 2 until Slicer restarts (the user has been asked)."""
+        replaced = getattr(slicer, "_imageMaskingReplaced", None)  # survives a module reload
+        if not replaced:
+            return False
+        changes = ", ".join(f"{name} {old} to {new}" for name, old, new in replaced)
+        if slicer.util.confirmOkCancelDisplay(
+                f"Slicer has to restart before SAM 2 can load: the install updated packages that are "
+                f"in use ({changes}).\n\nRestart now?", "Restart Slicer"):
+            slicer.util.restart()
+        return True
+
     def ensureDependencies(self):
+        if self.askRestart():
+            return False
+        before = self.installedVersions()
         try:
             import torch  # noqa: F401
         except ImportError:
@@ -1114,26 +1174,35 @@ class ImageMaskingLogic(ScriptedLoadableModuleLogic):
             import sam2  # noqa: F401
             import hydra  # noqa: F401
             import iopath  # noqa: F401
-            return True
+            missing = False
         except ImportError:
-            pass
-        if not slicer.util.confirmOkCancelDisplay("Install SAM 2 (and hydra-core, iopath)? Needs a network "
-                                                  "connection.", "Install Python packages"):
+            missing = True
+        if missing:
+            if not slicer.util.confirmOkCancelDisplay("Install SAM 2 (and hydra-core, iopath)? Needs a network "
+                                                      "connection.", "Install Python packages"):
+                return False
+            try:
+                import cv2  # noqa: F401
+            except ImportError:
+                slicer.util.pip_install("opencv-contrib-python")
+            slicer.util.pip_install("hydra-core>=1.3.2 iopath>=0.1.10")
+            # without its optional CUDA extension, and without dependencies so pip keeps the PyTorch extension's torch
+            os.environ["SAM2_BUILD_CUDA"] = "0"
+            try:
+                slicer.util.pip_install(f"--no-deps --no-build-isolation {self.SAM2_ARCHIVE}")
+            except Exception:
+                slicer.util.pip_install(f"--no-deps {self.SAM2_ARCHIVE}")
+            import importlib
+            importlib.invalidate_caches()
+        # An install that replaced a package this session has loaded (numpy, on a first install)
+        # leaves the session unable to import SAM 2: restart instead of failing in the import.
+        replaced = self.replacedInUse(before)
+        if replaced:
+            slicer._imageMaskingReplaced = replaced
+            self.askRestart()
             return False
-        try:
-            import cv2  # noqa: F401
-        except ImportError:
-            slicer.util.pip_install("opencv-contrib-python")
-        slicer.util.pip_install("hydra-core>=1.3.2 iopath>=0.1.10")
-        # without its optional CUDA extension, and without dependencies so pip keeps the PyTorch extension's torch
-        os.environ["SAM2_BUILD_CUDA"] = "0"
-        try:
-            slicer.util.pip_install(f"--no-deps --no-build-isolation {self.SAM2_ARCHIVE}")
-        except Exception:
-            slicer.util.pip_install(f"--no-deps {self.SAM2_ARCHIVE}")
-        import importlib
-        importlib.invalidate_caches()
-        import sam2  # noqa: F401
+        if missing:
+            import sam2  # noqa: F401
         return True
 
     def checkpointDir(self):
