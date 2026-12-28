@@ -66,6 +66,9 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.cancelTaskButton = None
         self.reconnectTaskButton = None
         self.nodeDashboardLabel = None
+        self.nodeStateLabel = None
+        self.nodeResourcesLabel = None
+        self.inputSummaryLabel = None
         
         # NodeODM management
         self.launchWebODMButton = None
@@ -84,13 +87,16 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             "skip-orthophoto": True,
             "texturing-single-material": True,
             "use-3dmesh": True,
+            # Not on the panel: a launched node sets the mesh cell from what the photos resolve
+            # (ODMLib/odmpatches/meshcell_helper.py). This value is only the finest cell allowed and
+            # what a run falls back on, and 12 was finer than the photos in every session so far.
+            "mesh-octree-depth": 12,
         }
         self.baselineParams.update(pipeline.TASK_OPTIONS)
         
         # WebODM parameter levels
         self.factorLevels = {
             "matcher-neighbors": [16, 0, 8, 10, 12, 24],
-            "mesh-octree-depth": [12, 13, 14],
             "mesh-size": [300000, 500000, 750000, 1000000, 3000000],
             "min-num-features": [2500, 10000, 20000, 50000],
             "pc-filter": [1, 2, 3, 4, 5],
@@ -147,6 +153,20 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # Manager for WebODM operations
         self.webODMManager = None
 
+    # The two names of the one button under the job list (see ODMManager._updateTaskButtons).
+    REMOVE_FROM_LIST = "Remove From List"
+    DELETE_FAILED = "Delete Failed Job"
+
+    @staticmethod
+    def smallerFont(widget, steps=2):
+        """Set the widget's font `steps` sizes below the one it has (the user's Slicer font, not a fixed size)."""
+        font = widget.font
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(max(6.0, font.pointSizeF() - steps))
+        elif font.pixelSize() > 0:
+            font.setPixelSize(max(8, font.pixelSize() - steps))
+        widget.setFont(font)
+
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
         
@@ -154,48 +174,34 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self._ensurePyODMInstalled()
         
         #
-        # Input Folder Selection
+        # The masked photos, and what gives the model its size. Not in a section of its own: it is
+        # the first thing to set, and it is what every other line of the panel depends on.
         #
-        inputCollapsible = ctk.ctkCollapsibleButton()
-        inputCollapsible.text = "Masked Images Folder"
-        self.layout.addWidget(inputCollapsible)
-        inputFormLayout = qt.QFormLayout(inputCollapsible)
-        
+        inputFormLayout = qt.QFormLayout()
+        self.layout.addLayout(inputFormLayout)
+
         self.inputFolderSelector = ctk.ctkDirectoryButton()
         self.inputFolderSelector.setToolTip("Select the folder containing masked images from PhotoMasking or VideoMasking")
         # A new button stands on the current directory, often the home folder. That is not a
         # choice (see imagesFolder), so it is not shown as one.
         self.inputFolderSelector.text = "Choose the folder with the masked images..."
-        inputFormLayout.addRow("Masked Images Folder:", self.inputFolderSelector)
-        
-        #
-        # Manage WebODM (Install/Launch) Collapsible
-        #
-        manageWODMCollapsible = ctk.ctkCollapsibleButton()
-        manageWODMCollapsible.text = "Manage NodeODM (Install/Launch)"
-        self.layout.addWidget(manageWODMCollapsible)
-        manageWODMFormLayout = qt.QFormLayout(manageWODMCollapsible)
-        
-        buttonRow = qt.QHBoxLayout()
-        self.launchWebODMButton = qt.QPushButton("Launch NodeODM")
-        self.stopWebODMButton = qt.QPushButton("Stop Node")
-        buttonRow.addWidget(self.launchWebODMButton)
-        buttonRow.addWidget(self.stopWebODMButton)
-        manageWODMFormLayout.addRow(buttonRow)
-        
-        #
-        # Scale: the markers of one set (one acquisition) scale the model
-        #
-        scaleCollapsible = ctk.ctkCollapsibleButton()
-        scaleCollapsible.text = "Scale"
-        self.layout.addWidget(scaleCollapsible)
-        scaleFormLayout = qt.QFormLayout(scaleCollapsible)
+        inputLabel = qt.QLabel("Masked images:")
+        labelFont = inputLabel.font
+        labelFont.setBold(True)
+        inputLabel.setFont(labelFont)
+        inputFormLayout.addRow(inputLabel, self.inputFolderSelector)
+        # What the folder holds, so that a choice shows at once whether it is the right one.
+        self.inputSummaryLabel = qt.QLabel("")
+        self.inputSummaryLabel.setWordWrap(True)          # wraps instead of widening the panel
+        inputFormLayout.addRow("", self.inputSummaryLabel)
 
+        # Scale: the markers of one set (one acquisition) give the model its size
         self.scaleSetCombo = qt.QComboBox()
         self.scaleSetCombo.setToolTip(
-            "The set whose ArUco markers scale the model. Use one acquisition in which the markers "
-            "stay fixed relative to the specimen; the markers of all other sets are ignored.")
-        scaleFormLayout.addRow("Scale from:", self.scaleSetCombo)
+            "The set whose ArUco markers give the model its size in mm. Use one acquisition in which the\n"
+            "markers stay fixed relative to the specimen; the markers of all other sets are ignored.\n"
+            "Without markers the model's size is arbitrary.")
+        inputFormLayout.addRow("Model size from:", self.scaleSetCombo)
 
         self.markerLayoutSelector = ctk.ctkPathLineEdit()
         self.markerLayoutSelector.filters = ctk.ctkPathLineEdit().Files
@@ -208,7 +214,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # Only needed when the set's markers do not bring their own layout (a known target
         # such as the turntable ring does); shown only then.
         self.markerLayoutLabel = qt.QLabel("Marker layout:")
-        scaleFormLayout.addRow(self.markerLayoutLabel, self.markerLayoutSelector)
+        inputFormLayout.addRow(self.markerLayoutLabel, self.markerLayoutSelector)
 
         # Only needed for folders that were not masked with ImageMasking (which saves the
         # markers it found, with their dictionary); shown only then.
@@ -217,117 +223,78 @@ class ODMWidget(ScriptedLoadableModuleWidget):
                                        "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250", "DICT_6X6_50",
                                        "DICT_6X6_250", "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11"])
         self.markerDictLabel = qt.QLabel("Marker dictionary:")
-        scaleFormLayout.addRow(self.markerDictLabel, self.markerDictCombo)
+        inputFormLayout.addRow(self.markerDictLabel, self.markerDictCombo)
 
         self.scaleSetCombo.connect('currentIndexChanged(int)', self.updateScaleControls)
         self.scaleSetCombo.connect('activated(int)', self.onScaleSetChosen)
         self.markerLayoutSelector.connect('currentPathChanged(QString)', self.onMarkerLayoutChanged)
 
         #
-        # Launch WebODM Task Collapsible
+        # Reconstruction Settings: a long list that is rarely changed, so it is set in two columns
+        # and in a smaller font than the rest of the panel.
         #
-        webodmTaskCollapsible = ctk.ctkCollapsibleButton()
-        webodmTaskCollapsible.text = "Launch WebODM Task"
-        self.layout.addWidget(webodmTaskCollapsible)
-        webodmTaskFormLayout = qt.QFormLayout(webodmTaskCollapsible)
-        
-        self.nodeIPLineEdit = qt.QLineEdit("127.0.0.1")
-        self.nodeIPLineEdit.setToolTip("Enter the IP address of the NodeODM instance (e.g. 127.0.0.1).")
-        webodmTaskFormLayout.addRow("Node IP:", self.nodeIPLineEdit)
-        
-        self.nodePortSpinBox = qt.QSpinBox()
-        self.nodePortSpinBox.setMinimum(1)
-        self.nodePortSpinBox.setMaximum(65535)
-        self.nodePortSpinBox.setValue(3002)
-        self.nodePortSpinBox.setToolTip("Port number on which NodeODM is listening. Commonly 3001 or 3002.")
-        webodmTaskFormLayout.addRow("Node Port:", self.nodePortSpinBox)
+        settingsCollapsible = ctk.ctkCollapsibleButton()
+        settingsCollapsible.text = "Reconstruction Settings"
+        self.layout.addWidget(settingsCollapsible)
+        settingsLayout = qt.QVBoxLayout(settingsCollapsible)
 
-        self.nodeTokenLineEdit = qt.QLineEdit()
-        self.nodeTokenLineEdit.setEchoMode(qt.QLineEdit.Password)
-        self.nodeTokenLineEdit.setToolTip("Access token of the node. Empty for a node launched here.")
-        webodmTaskFormLayout.addRow("Node Token:", self.nodeTokenLineEdit)
-
-        self.nodeDashboardLabel = qt.QLabel()
-        self.nodeDashboardLabel.setOpenExternalLinks(True)
-        self.nodeDashboardLabel.setToolTip(
-            "Opens the NodeODM dashboard in your browser.\n"
-            "Shows every task on this node (running, queued and finished) and lets you cancel them."
-        )
-        webodmTaskFormLayout.addRow("Node Dashboard:", self.nodeDashboardLabel)
-        self.nodeIPLineEdit.connect('textChanged(QString)', self.onNodeAddressChanged)
-        self.nodePortSpinBox.connect('valueChanged(int)', self.onNodeAddressChanged)
-        self.nodeTokenLineEdit.connect('editingFinished()', self.onNodeAddressChanged)
-        self.updateNodeDashboardLink()
-
-        # WebODM parameter tooltips
+        # What changing each setting does.
         parameterTooltips = {
             "matcher-neighbors": (
-                "Perform image matching with the nearest images based on GPS exif data.\n"
-                "Set to 0 to match by triangulation.\nODM default: 0"
-            ),
-            "mesh-octree-depth": (
-                "Octree depth used in mesh reconstruction. Increase for more vertices.\n"
-                "Typical range 8-12.\nODM default: 11"
+                "No effect on photos without GPS: every photo is matched with every other."
             ),
             "mesh-size": (
-                "Max vertex count for the output mesh.\nODM default: 200000"
+                "Upper limit on the model's polygons (twice this value).\n"
+                "Lower: coarser surface, faster texturing, less memory."
             ),
             "min-num-features": (
-                "Minimum number of features to extract per image.\n"
-                "Higher values can help with low-overlap areas but increase processing.\n"
-                "A node started with 'Launch NodeODM' raises the number by itself (up to 4x)\n"
-                "when photo sets share too few features to be joined.\nODM default: 10000"
+                "Features found per photo to place the cameras.\n"
+                "Higher: more time and memory in matching.\n"
+                "Raised automatically (up to 4x) when photo sets do not join."
             ),
             "pc-filter": (
-                "Filters the point cloud by removing outliers.\n"
-                "Value = # of standard deviations from local mean; lower removes more.\n"
-                "Low values (1-2) also delete real surface where few photos see it,\n"
-                "such as the inside of a braincase.\nODM default: 5"
+                "Removes stray points; lower removes more.\n"
+                "1 or 2 also delete real surface that few photos see."
             ),
             "matcher-type": (
-                "Matcher algorithm: bruteforce, bow, or flann.\n"
-                "FLANN is slower but stable, BOW is faster but might miss matches,\n"
-                "BRUTEFORCE is slow but robust.\nODM default: flann"
+                "How features are matched between photos.\n"
+                "bow: faster, may miss matches. bruteforce: slowest."
             ),
             "feature-type": (
-                "Keypoint/descriptor algorithm: akaze, dspsift, hahog, orb, sift.\n"
-                "The preselected hahog is the one this module's reconstructions were\n"
-                "measured with.\nODM default: dspsift"
+                "Kind of feature used to place the cameras.\n"
+                "Only hahog has been tested with this module."
             ),
             "feature-quality": (
-                "Feature extraction quality: ultra, high, medium, low, lowest.\n"
-                "Higher quality = better features, but slower.\nODM default: high"
+                "Size of the photo copies used to find features: ultra is full size (up to 4480 px),\n"
+                "each step down is half.\n"
+                "Lower: faster, but photo sets may fail to join."
             ),
             "pc-quality": (
-                "Point cloud quality: ultra, high, medium, low, lowest.\n"
-                "Higher = denser cloud, more resources.\nODM default: medium"
+                "Size of the depth maps: ultra is half the photo size, each step down half again.\n"
+                "Lower: coarser surface, about a quarter of the memory and disk per step."
             ),
             "optimize-disk-space": (
-                "Delete large intermediate files to reduce disk usage.\n"
-                "Prevents partial pipeline restarts.\nODM default: False"
+                "True: working files are deleted during the run, which lowers the disk peak."
             ),
             "no-gpu": (
-                "Disable GPU usage even if available.\nODM default: False"
+                "True: depth maps are computed on the CPU, about 7 times slower."
             ),
         }
-        
-        # Create combo boxes for each WebODM parameter
+
+        settingRows = []  # (name, tooltip, widget), in the order they are laid out
         for factorName, levels in self.factorLevels.items():
             combo = qt.QComboBox()
+            # Two columns must not make the module panel wider (Slicer widens the panel to what its
+            # widest row asks for): a box asks for a few characters and takes the room there is.
+            combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(6)
             for val in levels:
                 combo.addItem(str(val))
             if factorName in self.factorDefaults:
                 combo.setCurrentIndex(combo.findText(str(self.factorDefaults[factorName])))
-            
-            # Assign tooltip
-            if factorName in parameterTooltips:
-                combo.setToolTip(parameterTooltips[factorName])
-            else:
-                combo.setToolTip(f"Parameter '{factorName}' is not documented in the tooltips dictionary.")
-            
             self.factorComboBoxes[factorName] = combo
-            webodmTaskFormLayout.addRow(f"{factorName}:", combo)
-        
+            settingRows.append((factorName, parameterTooltips.get(factorName, ""), combo))
+
         # Max concurrency: one thread per processor core of this computer. A node on another
         # computer is asked for its own count when the task is sent, and the value is lowered to it.
         default_concurrency = memory.physical_cores()
@@ -335,35 +302,39 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.maxConcurrencySpinBox = qt.QSpinBox()
         self.maxConcurrencySpinBox.setRange(1, max(default_concurrency, os.cpu_count() or 1))
         self.maxConcurrencySpinBox.setValue(default_concurrency)
-        self.maxConcurrencySpinBox.setToolTip(
-            f"Threads and worker processes the task may use.\n"
-            f"Default: {default_concurrency}, the processor cores of this computer.\n"
-            "Never more than the node has: the value is lowered to the node's count when the task is sent.\n"
-            "Fewer threads need less memory and take longer."
-        )
-        webodmTaskFormLayout.addRow("max-concurrency:", self.maxConcurrencySpinBox)
-        
-        # TODO: Add WebODM parameter controls here (will be added in next step)
-        
-        self.datasetNameLineEdit = qt.QLineEdit("SlicerReconstruction")
-        self.datasetNameLineEdit.setToolTip(
-            "Labels this dataset on the node, and names the WebODM_<name> results folder.\n\n"
-            "Defaults to the images folder's own name (e.g. UWBM_82409), so a task on the node\n"
-            "says which photos it came from rather than only when it ran.\n"
-            "Type your own and it stops following the folder."
-        )
-        webodmTaskFormLayout.addRow("name:", self.datasetNameLineEdit)
+        settingRows.append(("max-concurrency",
+                            "Threads used. More: faster, and more memory in feature detection,\n"
+                            "undistortion and depth maps.\n"
+                            f"Default: {default_concurrency}, the processor cores of this computer; lowered to the\n"
+                            "node's count when the task is sent.",
+                            self.maxConcurrencySpinBox))
+
+        settingsGrid = qt.QGridLayout()
+        settingsLayout.addLayout(settingsGrid)
+        perColumn = (len(settingRows) + 1) // 2
+        for index, (name, toolTip, settingWidget) in enumerate(settingRows):
+            column, row = (0, index) if index < perColumn else (1, index - perColumn)
+            nameLabel = qt.QLabel(f"{name}:")
+            for part in (nameLabel, settingWidget):
+                part.setToolTip(toolTip)
+                self.smallerFont(part)
+            settingsGrid.addWidget(nameLabel, row, 2 * column)
+            settingsGrid.addWidget(settingWidget, row, 2 * column + 1)
+        settingsGrid.setColumnStretch(1, 1)
+        settingsGrid.setColumnStretch(3, 1)
 
         # Limits for large datasets. Off by default: a task then uses what it needs. Ticked, the task is
         # given a memory and a disk limit and gives up texture detail first, then as little geometry as
         # needed (ODMLib/odmpatches/fitbudget.py). The limits are offered from the node and can be changed.
+        limitsFormLayout = qt.QFormLayout()
+        settingsLayout.addLayout(limitsFormLayout)
         self.efficientCheckBox = qt.QCheckBox(memory.SWITCH)
         self.efficientCheckBox.setToolTip(
             "The task is kept inside the two limits below.\n"
             "Photos that fit as they are lose nothing. Otherwise the texture is made from fewer of the\n"
             "photos first, and then the depth maps are made a little smaller, by no more than needed."
         )
-        webodmTaskFormLayout.addRow(self.efficientCheckBox)
+        limitsFormLayout.addRow(self.efficientCheckBox)
         self.limitsWidget = qt.QWidget()
         limitsLayout = qt.QHBoxLayout(self.limitsWidget)
         limitsLayout.setContentsMargins(0, 0, 0, 0)
@@ -385,36 +356,117 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             limitsLayout.addWidget(qt.QLabel(label))
             limitsLayout.addWidget(spinBox)
         limitsLayout.addStretch(1)
-        webodmTaskFormLayout.addRow(self.limitsWidget)
+        limitsFormLayout.addRow(self.limitsWidget)
         self.fitRowLabel = qt.QLabel("Changed to fit:")
         self.fitLabel = qt.QLabel("")
         self.fitLabel.setWordWrap(True)
-        webodmTaskFormLayout.addRow(self.fitRowLabel, self.fitLabel)
+        limitsFormLayout.addRow(self.fitRowLabel, self.fitLabel)
         for limitWidget in (self.limitsWidget, self.fitRowLabel, self.fitLabel):
             limitWidget.setVisible(False)
 
+        #
+        # NodeODM: the node, and sending a reconstruction to it
+        #
+        nodeCollapsible = ctk.ctkCollapsibleButton()
+        nodeCollapsible.text = "NodeODM"
+        self.layout.addWidget(nodeCollapsible)
+        nodeFormLayout = qt.QFormLayout(nodeCollapsible)
+
+        buttonRow = qt.QHBoxLayout()
+        self.launchWebODMButton = qt.QPushButton("Launch NodeODM")
+        self.stopWebODMButton = qt.QPushButton("Stop Node")
+        for nodeButton in (self.launchWebODMButton, self.stopWebODMButton):
+            buttonFont = nodeButton.font
+            buttonFont.setBold(True)
+            nodeButton.setFont(buttonFont)
+            buttonRow.addWidget(nodeButton, 1)            # half the row each
+        nodeFormLayout.addRow(buttonRow)
+        # Whether the node of the fields below answers (green) or not (red), and under it what it
+        # has. Both follow the estimate lines. Neither widens the panel: the second wraps.
+        self.nodeStateLabel = qt.QLabel("")
+        nodeFormLayout.addRow(self.nodeStateLabel)
+        self.nodeResourcesLabel = qt.QLabel("")
+        self.nodeResourcesLabel.setWordWrap(True)
+        self.nodeResourcesLabel.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
+        nodeFormLayout.addRow(self.nodeResourcesLabel)
+
+        self.nodeIPLineEdit = qt.QLineEdit("127.0.0.1")
+        self.nodeIPLineEdit.setToolTip("Enter the IP address of the NodeODM instance (e.g. 127.0.0.1).")
+        self.nodePortSpinBox = qt.QSpinBox()
+        self.nodePortSpinBox.setMinimum(1)
+        self.nodePortSpinBox.setMaximum(65535)
+        self.nodePortSpinBox.setValue(3002)
+        self.nodePortSpinBox.setToolTip("Port number on which NodeODM is listening. Commonly 3001 or 3002.")
+        self.nodeTokenLineEdit = qt.QLineEdit()
+        self.nodeTokenLineEdit.setEchoMode(qt.QLineEdit.Password)
+        self.nodeTokenLineEdit.setToolTip("Access token of the node. Empty for a node launched here.")
+        addressRow = qt.QHBoxLayout()
+        for label, field, stretch in (("Node IP:", self.nodeIPLineEdit, 2), ("Port:", self.nodePortSpinBox, 0),
+                                      ("Token:", self.nodeTokenLineEdit, 1)):
+            addressRow.addWidget(qt.QLabel(label))
+            addressRow.addWidget(field, stretch)
+            if stretch:
+                # The two text fields share the room there is. Left to ask for their usual width, three
+                # fields on one row made this the widest row of the panel, and Slicer widens the panel to it.
+                field.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+        nodeFormLayout.addRow(addressRow)
+
+        self.nodeDashboardLabel = qt.QLabel()
+        self.nodeDashboardLabel.setOpenExternalLinks(True)
+        self.nodeDashboardLabel.setToolTip(
+            "Opens the NodeODM dashboard in your browser.\n"
+            "Shows every task on this node (running, queued and finished) and lets you cancel them."
+        )
+        nodeFormLayout.addRow("Dashboard:", self.nodeDashboardLabel)
+        self.nodeIPLineEdit.connect('textChanged(QString)', self.onNodeAddressChanged)
+        self.nodePortSpinBox.connect('valueChanged(int)', self.onNodeAddressChanged)
+        self.nodeTokenLineEdit.connect('editingFinished()', self.onNodeAddressChanged)
+        self.updateNodeDashboardLink()
+
+        self.datasetNameLineEdit = qt.QLineEdit("SlicerReconstruction")
+        self.datasetNameLineEdit.setToolTip(
+            "Labels this dataset on the node, and names the WebODM_<name> results folder.\n\n"
+            "Defaults to the images folder's own name (e.g. UWBM_82409), so a task on the node\n"
+            "says which photos it came from rather than only when it ran.\n"
+            "Type your own and it stops following the folder."
+        )
+        nodeFormLayout.addRow("Name:", self.datasetNameLineEdit)
+
         # Memory the task is expected to need, against what the node has; follows the folder,
-        # the node and the parameters above.
+        # the node and the settings above.
         self.expectedMemoryLabel = qt.QLabel("")
         self.expectedMemoryLabel.setWordWrap(True)
-        webodmTaskFormLayout.addRow("Expected memory:", self.expectedMemoryLabel)
+        nodeFormLayout.addRow("Expected memory:", self.expectedMemoryLabel)
         self.expectedDiskLabel = qt.QLabel("")
         self.expectedDiskLabel.setWordWrap(True)
-        webodmTaskFormLayout.addRow("Expected disk space:", self.expectedDiskLabel)
+        nodeFormLayout.addRow("Expected disk space:", self.expectedDiskLabel)
         self._photoSurvey = (None, None)
         self.memoryEstimateTimer = qt.QTimer(self.expectedMemoryLabel)  # goes away with the panel
         self.memoryEstimateTimer.setSingleShot(True)
         self.memoryEstimateTimer.setInterval(400)
         self.memoryEstimateTimer.connect('timeout()', self.updateMemoryEstimate)
 
-        self.launchWebODMTaskButton = qt.QPushButton("Run NodeODM Task With Selected Parameters")
+        # The one button that starts the work: the largest on the panel.
+        self.launchWebODMTaskButton = qt.QPushButton("Run/Queue Reconstruction")
         self.launchWebODMTaskButton.setToolTip(
-            "Queues one reconstruction on the node. The photos are uploaded in the background."
+            "Sends one reconstruction to the node. It starts at once, or waits in the node's queue\n"
+            "behind the ones already there. The photos are uploaded in the background."
         )
-        webodmTaskFormLayout.addWidget(self.launchWebODMTaskButton)
+        runFont = self.launchWebODMTaskButton.font
+        runFont.setBold(True)
+        self.launchWebODMTaskButton.setFont(runFont)
+        self.launchWebODMTaskButton.setMinimumHeight(int(1.8 * self.launchWebODMTaskButton.sizeHint.height()))
+        nodeFormLayout.addRow(self.launchWebODMTaskButton)
         self.launchWebODMTaskButton.setEnabled(True)
 
-        # Every job sent from here, on whichever node, until it is taken off the list.
+        #
+        # Jobs: every job sent from here, on whichever node, until it is taken off the list.
+        #
+        jobsCollapsible = ctk.ctkCollapsibleButton()
+        jobsCollapsible.text = "Jobs"
+        self.layout.addWidget(jobsCollapsible)
+        jobsFormLayout = qt.QFormLayout(jobsCollapsible)
+
         self.jobsTable = qt.QTableWidget(0, 3)
         self.jobsTable.setHorizontalHeaderLabels(["Job", "Node", "State"])
         self.jobsTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
@@ -426,7 +478,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.jobsTable.horizontalHeader().setSectionResizeMode(1, qt.QHeaderView.ResizeToContents)
         self.jobsTable.horizontalHeader().setSectionResizeMode(2, qt.QHeaderView.ResizeToContents)
         self.jobsTable.setMinimumHeight(120)
-        webodmTaskFormLayout.addRow("Jobs:", self.jobsTable)
+        jobsFormLayout.addRow(self.jobsTable)
 
         taskControlRow = qt.QHBoxLayout()
         self.cancelTaskButton = qt.QPushButton("Cancel Job")
@@ -434,14 +486,25 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.cancelTaskButton.setToolTip("Stops the selected job and deletes its files on the node.")
         taskControlRow.addWidget(self.cancelTaskButton)
 
-        self.removeJobButton = qt.QPushButton("Remove From List")
+        # One button, named for what it does to the selected job (ODMManager._updateTaskButtons):
+        # a finished job is only taken off the list, a failed one is deleted on the node first.
+        self.removeJobButton = qt.QPushButton(self.DELETE_FAILED)
+        self.removeJobButton.setMinimumWidth(self.removeJobButton.sizeHint.width())  # no jump when the name changes
+        self.removeJobButton.text = self.REMOVE_FROM_LIST
         self.removeJobButton.setEnabled(False)
         self.removeJobButton.setToolTip(
-            "Takes the selected finished job off the list. Downloaded results stay where they are;\n"
-            "what a failed job left on the node is deleted."
+            "A finished job is taken off the list; its downloaded results stay where they are.\n"
+            "A failed job is also deleted on the node, with the files it left there."
         )
         taskControlRow.addWidget(self.removeJobButton)
-        webodmTaskFormLayout.addRow(taskControlRow)
+
+        self.reconnectTaskButton = qt.QPushButton("Add Task From Node...")
+        self.reconnectTaskButton.setToolTip(
+            "Puts a task that is already on the node on the list, for instance one sent from another\n"
+            "Slicer session. Its results are downloaded to the folder chosen above when it finishes."
+        )
+        taskControlRow.addWidget(self.reconnectTaskButton)
+        jobsFormLayout.addRow(taskControlRow)
 
         self.webodmLogTextEdit = qt.QTextEdit()
         self.webodmLogTextEdit.setReadOnly(True)
@@ -449,17 +512,14 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # A long task prints hundreds of thousands of lines. Without a limit the box keeps them all and
         # Slicer stands still for minutes laying them out each time the panel is shown again.
         self.webodmLogTextEdit.document.setMaximumBlockCount(2000)
-        webodmTaskFormLayout.addRow("Console Log:", self.webodmLogTextEdit)
-
-        self.reconnectTaskButton = qt.QPushButton("Add Task From Node...")
-        self.reconnectTaskButton.setToolTip(
-            "Puts a task that is already on the node on the list, for instance one sent from another\n"
-            "Slicer session. Its results are downloaded to the folder chosen above when it finishes."
-        )
-        webodmTaskFormLayout.addRow(self.reconnectTaskButton)
+        # Its name on a line of its own, so that the box has the whole width; log lines are long,
+        # so they are set in the smaller font of the settings.
+        self.smallerFont(self.webodmLogTextEdit)
+        jobsFormLayout.addRow(qt.QLabel("Console Log:"))
+        jobsFormLayout.addRow(self.webodmLogTextEdit)
 
         self.importModelButton = qt.QPushButton("Import Reconstructed Model")
-        self.layout.addWidget(self.importModelButton)
+        jobsFormLayout.addRow(self.importModelButton)
         
         # #
         # # Save/Restore Task (TODO: Future feature)
@@ -737,6 +797,12 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         texts, limits = result["texts"], result["limits"]
         if result.get("key") and result.get("found"):
             self._photoSurvey = (tuple(result["key"]), result["found"])
+        self.inputSummaryLabel.setText(self.inputSummary(result))
+        state, style, resources = self.nodeState(result)
+        self.nodeStateLabel.setText(state)
+        self.nodeStateLabel.setStyleSheet(style)
+        self.nodeResourcesLabel.setText(resources)
+        self.nodeResourcesLabel.setVisible(bool(resources))
         self.expectedMemoryLabel.setText(texts[0])
         self.expectedMemoryLabel.setStyleSheet(texts[1])
         self.expectedDiskLabel.setText(texts[2])
@@ -754,6 +820,37 @@ class ODMWidget(ScriptedLoadableModuleWidget):
                     blocked = spinBox.blockSignals(True)
                     spinBox.setValue(int(value))
                     spinBox.blockSignals(blocked)
+
+    def inputSummary(self, result):
+        """What the chosen folder holds, e.g. '4 sets · 500 photos · all masked'."""
+        if not self.imagesFolder():
+            return ""
+        key = result.get("key")
+        if not key or not key[1]:
+            return "No photos found."
+        photos, masks, sets = int(key[1]), int(key[2]), int(result.get("sets") or 0)
+        parts = [f"{sets} sets"] if sets > 1 else []
+        parts.append(f"{photos} photos")
+        parts.append("all masked" if masks >= photos else f"{masks} of {photos} masked" if masks else "no masks")
+        return " \u00b7 ".join(parts)
+
+    NODE_UP = "color: #1e8449; font-weight: bold;"
+    NODE_DOWN = "color: #c0392b; font-weight: bold;"
+
+    def nodeState(self, result):
+        """(state, its style, what the node has) for the node of the address fields."""
+        if "node" not in result:
+            return "", "", ""                             # the question was not answered
+        node = result["node"]
+        if not node:
+            local = self.nodeAddress()[0] in ("127.0.0.1", "localhost")
+            return ("ODM Stopped" if local else "ODM Not Answering"), self.NODE_DOWN, ""
+        parts = []
+        if node[2]:
+            parts.append(f"{int(node[2])} threads")
+        if node[1] is not None:
+            parts.append(f"{node[1]:.0f} GB memory free")
+        return "ODM Running", self.NODE_UP, " \u00b7 ".join(parts)
 
     def _estimateFailed(self, why):
         return {"texts": [f"could not be estimated ({why})", "", "", "", "", ""], "limits": None}
@@ -853,7 +950,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         previous = self.scaleSetCombo.currentData
         self.scaleSetCombo.blockSignals(True)
         self.scaleSetCombo.clear()
-        self.scaleSetCombo.addItem("None (model is not scaled)", "")
+        self.scaleSetCombo.addItem("No markers (size unknown)", "")
         found_sets = scale.find_sets(self.imagesFolder())
         # Of the sets that show a known target only one is offered: the specimen is turned over
         # between sets, so any second one would contradict it.
@@ -869,11 +966,12 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             except Exception:
                 found = target = None
             if target is not None:
-                text = f"{name}  \u2014  {scale.target_text(target)}"
+                what = scale.target_text(target).replace(" (", "; ").rstrip(")")
+                text = f"{name} ({what})" if target.get("status") == "none" else f"Markers in {name} ({what})"
             elif found is None:
-                text = f"{name}  \u2014  {nPhotos} photos, markers not detected yet"
+                text = f"Markers in {name} ({nPhotos} photos, not detected yet)"
             else:
-                text = f"{name}  \u2014  markers in {len(found)} of {nPhotos} photos"
+                text = f"Markers in {name} (seen in {len(found)} of {nPhotos} photos)"
             self.scaleSetCombo.addItem(text, name)
         index = self.scaleSetCombo.findData(previous) if previous else (0 if self._scaleSetChosen else -1)
         if index < 0:  # nothing chosen yet, or the chosen set is no longer offered
@@ -1226,14 +1324,25 @@ class ODMManager:
                     slicer.util.infoDisplay(f"Stopping container {cid} on port 3002...")
                     subprocess.run(["docker", "stop", cid], check=True)
             slicer.util.infoDisplay("NodeODM container stopped.")
+            self.widget.scheduleMemoryEstimate()          # the node's state line follows
         except Exception as e:
             slicer.util.errorDisplay(f"Failed to stop container:\n{str(e)}")
 
+    @staticmethod
+    def leftOnNode(job):
+        """True for a failed job whose task is still on its node, with the files it had made."""
+        return (job is not None and job["state"] == jobs.FAILED and bool(job.get("uuid"))
+                and not str(job.get("note") or "").startswith("the node no longer has it"))
+
     def _updateTaskButtons(self):
-        """Cancel is for a job that is still on its way, Remove for one that is not."""
+        """Cancel is for a job that is still on its way; the other button is for one that is not, and is
+        named for what it will do: a failed job is deleted on the node, any other only leaves the list."""
         job = self.selectedJob()
         self.widget.cancelTaskButton.setEnabled(job is not None and job["state"] in jobs.OPEN)
         self.widget.removeJobButton.setEnabled(job is not None and job["state"] not in jobs.OPEN)
+        text = self.widget.DELETE_FAILED if self.leftOnNode(job) else self.widget.REMOVE_FROM_LIST
+        if self.widget.removeJobButton.text != text:
+            self.widget.removeJobButton.text = text
 
     def onRunWebODMTask(self):
         """
@@ -1705,6 +1814,7 @@ class ODMManager:
                 self._reportPlacementChecks(job)
                 job.update(state=jobs.FAILED, note=info["error"] or "see the log")
                 self.log(job, "Failed on the node" + (f": {info['error']}" if info["error"] else "."))
+                self.recordFailure(job)
             else:
                 job.update(state=jobs.CANCELED, note="on the node")
                 self.log(job, "Canceled on the node.")
@@ -1751,11 +1861,30 @@ class ODMManager:
         self._watch()
 
     def onRemoveJobClicked(self):
-        """Take the selected finished job off the list; what it still has on the node is deleted."""
+        """Take the selected job off the list. A failed job is first deleted on its node, after a question:
+        what it left there can be most of a task's working files. Downloaded results are never touched."""
         job = self.selectedJob()
         if job is None or job["state"] in jobs.OPEN:
             return
-        if job.get("uuid") and (job["state"] != jobs.DONE or job.get("note")):
+        if self.leftOnNode(job):
+            box = qt.QMessageBox(qt.QMessageBox.Question, self.widget.DELETE_FAILED,
+                                 "Delete what this failed job left on the node?", qt.QMessageBox.Cancel,
+                                 slicer.util.mainWindow())
+            deleteButton = box.addButton("Delete", qt.QMessageBox.AcceptRole)
+            box.exec_()
+            if box.clickedButton() != deleteButton:
+                return
+            try:
+                jobs.task_remove(job["node"], job["uuid"])
+            except jobs.NodeSilent:
+                # Its files are still there: the job stays on the list so that this can be done later.
+                slicer.util.warningDisplay(f"The node at {jobs.node_text(job['node'])} is not answering. "
+                                           "The job's files are still on it.")
+                return
+            except jobs.NodeError:
+                pass                                      # the node no longer has it: nothing is left there
+        elif job.get("uuid") and (job["state"] != jobs.DONE or job.get("note")):
+            # a job canceled on the node itself, or one whose task could not be removed after the download
             try:
                 jobs.task_remove(job["node"], job["uuid"])
             except (jobs.NodeSilent, jobs.NodeError):
@@ -1804,6 +1933,21 @@ class ODMManager:
             self.log(job, f"  (could not write task record: {e})")
             return None
         return path
+
+    FAILURE_LOG_LINES = 300
+
+    def recordFailure(self, job):
+        """Add why a job failed, and the end of its log, to its task record. The log itself is on the node
+        and goes with the job's files when the job is deleted there; the record is what the user keeps."""
+        path = self.taskRecordPath(job["images_folder"], job["name"])
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            record["failed"] = {"error": job.get("note") or "", "log_end": list(job.get("_tail", []))[-self.FAILURE_LOG_LINES:]}
+            with open(path, "w") as f:
+                json.dump(record, f, indent=2, sort_keys=True)
+        except Exception as e:
+            self.log(job, f"  (could not add the failure to the task record: {e})")
 
     def checkScale(self, outDir, job=None):
         """

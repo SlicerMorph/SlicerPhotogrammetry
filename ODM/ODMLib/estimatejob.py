@@ -15,6 +15,8 @@ result:  texts    [memory text, memory style, disk text, disk style, what the li
          tips     [memory, disk, limits]: the longer account behind each line, for its tooltip
          limits   [disk GB, memory GB] in use, or None
          key, found   for 'known' of the next request
+         node     [memory installed GB, memory free GB, processors] of the node, or None when it does not answer
+         sets     number of photo sets in the folder
 """
 import json
 import os
@@ -78,7 +80,8 @@ def survey(folder, known=None, limit_seconds=SEARCH_SECONDS):
 def run(request):
     texts = ["", "", "", "", "", ""]
     tips = ["", "", ""]
-    limits = key = found = None
+    limits = key = found = resources = None
+    sets = 0
     try:
         resources = node_resources(request["ip"], request["port"], token=request.get("token") or "")
         installed, free = (resources[0], resources[1]) if resources else (None, None)
@@ -86,6 +89,7 @@ def run(request):
         if request.get("limits") is not None:
             limits = list(resolve_limits(request["limits"], installed, disk_free))
         key, found = survey(request.get("folder"), request.get("known"))
+        sets = len(scale.find_sets(request.get("folder")))
         if found:
             threads = int(request["threads"])
             if resources and resources[2]:
@@ -106,7 +110,8 @@ def run(request):
                 tips[2] = memory.fit_tooltip(plan)
     except Exception as e:
         texts = ["could not be estimated (%s)" % e, "", "", "", "", ""]
-    return {"texts": texts, "tips": tips, "limits": limits, "key": key, "found": found}
+    return {"texts": texts, "tips": tips, "limits": limits, "key": key, "found": found,
+            "node": list(resources) if resources else None, "sets": sets}
 
 
 if __name__ == "__main__":
