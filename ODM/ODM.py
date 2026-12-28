@@ -446,6 +446,9 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.webodmLogTextEdit = qt.QTextEdit()
         self.webodmLogTextEdit.setReadOnly(True)
         self.webodmLogTextEdit.setToolTip("Log of the job selected above.")
+        # A long task prints hundreds of thousands of lines. Without a limit the box keeps them all and
+        # Slicer stands still for minutes laying them out each time the panel is shown again.
+        self.webodmLogTextEdit.document.setMaximumBlockCount(2000)
         webodmTaskFormLayout.addRow("Console Log:", self.webodmLogTextEdit)
 
         self.reconnectTaskButton = qt.QPushButton("Add Task From Node...")
@@ -2046,7 +2049,8 @@ class ODMManager:
         slicer.util.infoDisplay(f"Importing model from:\n{obj_path}")
 
         try:
-            modelNode = slicer.util.loadModel(obj_path)
+            # SlicerMorph's OBJ reader (OBJFile), which also attaches the texture; loadModel would not
+            modelNode = slicer.util.loadNodeFromFile(obj_path, "OBJ")
             if modelNode:
                 slicer.util.setSliceViewerLayers(background=None, foreground=None, label=None, fit=True)
                 layoutManager = slicer.app.layoutManager()
