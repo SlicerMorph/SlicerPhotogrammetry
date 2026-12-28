@@ -1758,6 +1758,7 @@ class ODMManager:
                 self.log(job, f"Upload failed: {why}")
         elif said.get("model"):
             job.update(state=jobs.DONE, progress=100, note="" if said.get("removed") else "still on the node")
+            job.pop("undownloaded", None)
             self.log(job, f"Results are in {job['output_folder']}")
             if said.get("removed"):
                 self.log(job, "Removed from the node.")
@@ -1768,21 +1769,28 @@ class ODMManager:
             if job["_fetches"] < 3:
                 job.update(state=jobs.RUNNING, note="download failed, trying again")
             else:
-                job.update(state=jobs.FAILED, note=f"download failed: {why}")
+                # finished on the node, results still there: "Delete Failed Job" says so and offers the download again
+                job.update(state=jobs.FAILED, note=f"download failed: {why}", undownloaded=True)
             self.log(job, f"Download failed: {why}")
         self.saveJobs()
         self.showJobs()
         self._watch()
 
+    NODE_ANSWERED = "the node answered: "
+
     def pollJobs(self):
         """Ask the nodes about the jobs they have; start the download of one that has finished."""
         silent = set()
+        refusing = {}                                     # node -> the error it answers with
         for job in list(self.jobs):
             if job["state"] not in jobs.ON_NODE or job["id"] in self.work:
                 continue
             where = jobs.node_text(job["node"])
             if where in silent:
                 job["note"] = "node not answering"
+                continue
+            if where in refusing:
+                job["note"] = refusing[where]
                 continue
             try:
                 info = jobs.task_info(job["node"], job["uuid"], timeout=3)
@@ -1793,11 +1801,16 @@ class ODMManager:
                 silent.add(where)
                 job["note"] = "node not answering"
                 continue
-            except jobs.NodeError as e:
+            except jobs.NodeGone as e:
                 job.update(state=jobs.FAILED, note=f"the node no longer has it ({e})")
                 self.log(job, f"The node at {where} no longer has this task: {e}")
                 continue
-            if job["note"] == "node not answering":
+            except jobs.NodeError as e:
+                # An error that is not about the task (the node's own, a proxy's, a refused token) says
+                # nothing about the task: it keeps its state, and the node is asked again next time.
+                refusing[where] = job["note"] = self.NODE_ANSWERED + str(e)[:80]
+                continue
+            if job["note"] == "node not answering" or job["note"].startswith(self.NODE_ANSWERED):
                 job["note"] = ""
             job["progress"] = info["progress"]
             if info["state"] in (jobs.QUEUED, jobs.RUNNING):
@@ -1846,12 +1859,13 @@ class ODMManager:
                 if job["state"] in jobs.ON_NODE:
                     jobs.task_cancel(job["node"], job["uuid"])
                 jobs.task_remove(job["node"], job["uuid"])
-        except jobs.NodeSilent as e:
-            slicer.util.warningDisplay(
-                f"The node at {jobs.node_text(job['node'])} does not answer, so the job is still on it.\n\n{e}")
-            return
-        except jobs.NodeError:
+        except jobs.NodeGone:
             pass                                          # the node no longer has it
+        except (jobs.NodeSilent, jobs.NodeError) as e:
+            how = "does not answer" if isinstance(e, jobs.NodeSilent) else "answered with an error"
+            slicer.util.warningDisplay(
+                f"The node at {jobs.node_text(job['node'])} {how}, so the job is still on it.\n\n{e}")
+            return
         job.update(state=jobs.CANCELED, note="")
         if entry is not None:
             entry[0].kill()                               # onWorkFinished clears up
@@ -1867,22 +1881,38 @@ class ODMManager:
         if job is None or job["state"] in jobs.OPEN:
             return
         if self.leftOnNode(job):
+            # A job whose download failed is not a failed reconstruction: its finished results are
+            # what would be deleted, so the question says so and offers the download again.
+            waiting = bool(job.get("undownloaded"))
             box = qt.QMessageBox(qt.QMessageBox.Question, self.widget.DELETE_FAILED,
+                                 "This job finished, but its results could not be downloaded.\n"
+                                 "They are still on the node. Delete them?" if waiting else
                                  "Delete what this failed job left on the node?", qt.QMessageBox.Cancel,
                                  slicer.util.mainWindow())
-            deleteButton = box.addButton("Delete", qt.QMessageBox.AcceptRole)
+            againButton = box.addButton("Download Again", qt.QMessageBox.ActionRole) if waiting else None
+            deleteButton = box.addButton("Delete", qt.QMessageBox.DestructiveRole)
             box.exec_()
+            if againButton is not None and box.clickedButton() == againButton:
+                job.pop("undownloaded", None)
+                job["_fetches"] = 0
+                job.update(state=jobs.RUNNING, note="")   # the node is asked next, and the download starts
+                self.log(job, "Trying the download again.")
+                self.saveJobs()
+                self.showJobs()
+                self._watch()
+                return
             if box.clickedButton() != deleteButton:
                 return
             try:
                 jobs.task_remove(job["node"], job["uuid"])
-            except jobs.NodeSilent:
+            except jobs.NodeGone:
+                pass                                      # the node no longer has it: nothing is left there
+            except (jobs.NodeSilent, jobs.NodeError) as e:
                 # Its files are still there: the job stays on the list so that this can be done later.
-                slicer.util.warningDisplay(f"The node at {jobs.node_text(job['node'])} is not answering. "
+                how = "is not answering" if isinstance(e, jobs.NodeSilent) else f"answered with an error ({e})"
+                slicer.util.warningDisplay(f"The node at {jobs.node_text(job['node'])} {how}. "
                                            "The job's files are still on it.")
                 return
-            except jobs.NodeError:
-                pass                                      # the node no longer has it: nothing is left there
         elif job.get("uuid") and (job["state"] != jobs.DONE or job.get("note")):
             # a job canceled on the node itself, or one whose task could not be removed after the download
             try:

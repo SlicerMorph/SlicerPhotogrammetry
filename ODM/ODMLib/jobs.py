@@ -23,10 +23,12 @@ A job is a dict:
     output_folder  where the results go (absolute)
     created        local time, ISO
     record         what the task record beside the results needs (options, scale set, ...)
+    undownloaded   True for a job that finished on the node but whose results could not be downloaded
 Keys that start with "_" exist only while the panel is up and are not saved.
 """
 import json
 import os
+import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -43,7 +45,11 @@ _CODES = {10: QUEUED, 20: RUNNING, 30: FAILED, 40: DONE, 50: CANCELED}
 
 
 class NodeError(Exception):
-    """The node answered, with an error of its own (for instance a task it no longer has)."""
+    """The node answered, with an error: its own, a proxy's, a refused token. It says nothing about a task."""
+
+
+class NodeGone(NodeError):
+    """The node answered that it does not have the task (any more). Only this means the task is gone."""
 
 
 class NodeSilent(Exception):
@@ -156,10 +162,21 @@ def node_info(node, timeout=4):
     return _ask(node, "/info", timeout=timeout)
 
 
+def _about_task(uuid, ask):
+    """ask(), with the node's "<uuid> not found" told apart from every other error (NodeGone)."""
+    try:
+        return ask()
+    except NodeError as e:
+        if uuid and str(uuid) in str(e) and "not found" in str(e).lower():
+            raise NodeGone(str(e))
+        raise
+
+
 def task_info(node, uuid, from_line=None, timeout=4):
     """{"state", "progress", "error", "name", "lines"}: lines is the task's output from from_line on (None = not asked)."""
-    found = _ask(node, "/task/%s/info" % uuid, {"with_output": from_line} if from_line is not None else None,
-                 timeout=timeout)
+    found = _about_task(uuid, lambda: _ask(node, "/task/%s/info" % uuid,
+                                           {"with_output": from_line} if from_line is not None else None,
+                                           timeout=timeout))
     status = found.get("status") or {}
     return {"state": _CODES.get(status.get("code"), RUNNING), "progress": found.get("progress") or 0,
             "error": status.get("errorMessage") or "", "name": found.get("name") or "",
@@ -167,12 +184,12 @@ def task_info(node, uuid, from_line=None, timeout=4):
 
 
 def task_cancel(node, uuid, timeout=10):
-    return _ask(node, "/task/cancel", post={"uuid": uuid}, timeout=timeout)
+    return _about_task(uuid, lambda: _ask(node, "/task/cancel", post={"uuid": uuid}, timeout=timeout))
 
 
 def task_remove(node, uuid, timeout=30):
     """Delete the task and every file of it on the node."""
-    return _ask(node, "/task/remove", post={"uuid": uuid}, timeout=timeout)
+    return _about_task(uuid, lambda: _ask(node, "/task/remove", post={"uuid": uuid}, timeout=timeout))
 
 
 def task_list(node, timeout=4):
@@ -210,15 +227,41 @@ def submit(request):
     _say(uuid=task.uuid)
 
 
+def _into_place(part, out):
+    """Move a complete download from its own folder to the results folder. Results of the same task that are
+    already there are replaced, one entry at a time; nothing else in that folder is touched."""
+    if not os.path.exists(out):
+        os.rename(part, out)
+        return
+    for name in os.listdir(part):
+        target = os.path.join(out, name)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            os.remove(target)
+        shutil.move(os.path.join(part, name), target)
+    os.rmdir(part)
+
+
 def fetch(request):
-    """request: node, uuid, out, remove. The task is removed from the node only when the model has arrived."""
-    out = request["out"]
-    os.makedirs(out, exist_ok=True)
+    """request: node, uuid, out, remove. The results are downloaded into a folder of their own beside `out` and
+    moved into place only when the model is among them, so that a model already in `out` can never make an
+    incomplete download count as a finished one. The task is removed from the node only after that."""
+    out = os.path.normpath(request["out"])
+    part = out + ".part"
+    if os.path.isdir(part):
+        shutil.rmtree(part)                               # what an interrupted download left
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     task = _pyodm_node(request["node"]).get_task(request["uuid"])
-    task.download_assets(out, progress_callback=_progress())
+    try:
+        task.download_assets(part, progress_callback=_progress())
+        if model_file(part) is None:
+            raise RuntimeError("no model among the downloaded results")
+        _into_place(part, out)
+    except Exception:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
     model = model_file(out)
-    if model is None:
-        raise RuntimeError("no model among the downloaded results")
     removed = False
     if request.get("remove"):
         try:
