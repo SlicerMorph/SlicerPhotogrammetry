@@ -562,6 +562,9 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     seeds[fn] = dict(s, maskPath=mp)
             self.sets[name] = {"folder": folder, "files": files, "seeds": seeds}
         self.curSet = self.curFile = None  # nothing of the previous folder may stay on screen
+        self.flaggedButton.blockSignals(True)
+        self.flaggedButton.checked = False  # a filter set for the previous folder does not carry over
+        self.flaggedButton.blockSignals(False)
         self.restoreMarkerChoice()
         self.loadReports()
         self.refreshSetTable()
@@ -625,7 +628,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return [fn for fn in self.sets[name]["files"] if rep.get(fn, {}).get("flags")]
 
     def options(self):
-        label, ckpt = self.loadedModel or (self.modelCombo.currentText, "")
+        label = self.loadedModel[0] if self.loadedModel else self.modelCombo.currentText
+        ckpt = self.logic.checkpointPath(label)  # where it is kept now, not where it was when loaded
         target = self.arucoCombo.currentData or None
         dictionary = engine.marker_dictionary({"marker_target": target, "aruco_dict": self.arucoCombo.currentText})
         return {
@@ -735,10 +739,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
         files = self.sets[self.curSet]["files"]
         i = files.index(self.curFile) if self.curFile in files else 0
-        if self.flaggedButton.checked:
-            idx = [files.index(fn) for fn in self.flaggedOpen(self.curSet)]
-            if not idx:
-                return
+        idx = [files.index(fn) for fn in self.flaggedOpen(self.curSet)] if self.flaggedButton.checked else []
+        if idx:
             nxt = [k for k in idx if (k > i if d > 0 else k < i)]
             nxt.sort(reverse=d < 0)  # nearest first
             i = nxt[min(abs(d), len(nxt)) - 1] if nxt else (idx[0] if d > 0 else idx[-1])
@@ -833,9 +835,15 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for w in (self.jumpBackButton, self.prevButton, self.frameSpin, self.nextButton, self.jumpForwardButton):
             w.enabled = image
         nflag = sum(len(self.flaggedOpen(n)) for n in self.sets) if self.sets else 0
-        self.flaggedButton.enabled = nflag > 0 or self.flaggedButton.checked
-        self.flaggedButton.text = (f"Show only flagged ({len(self.flaggedOpen(self.curSet))})" if image
-                                   else "Show only flagged")
+        ncur = len(self.flaggedOpen(self.curSet)) if image else 0
+        if image and self.flaggedButton.checked and not ncur:
+            # nothing flagged in this set (all fixed, or another set or folder was opened): with the
+            # filter left on, the arrows would have no image to go to
+            self.flaggedButton.blockSignals(True)
+            self.flaggedButton.checked = False
+            self.flaggedButton.blockSignals(False)
+        self.flaggedButton.enabled = ncur > 0 if image else nflag > 0 or self.flaggedButton.checked
+        self.flaggedButton.text = f"Show only flagged ({ncur})" if image else "Show only flagged"
         for b in (self.includeButton, self.excludeButton, self.undoButton, self.clearButton):
             b.enabled = image and model
         seed = self.sets[self.curSet]["seeds"].get(self.curFile) if image else None
@@ -977,6 +985,15 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 "No seed, skipped: " + ", ".join(unseeded), "Run"):
             return
         markersOnly = set(getattr(self, "markersOnly", ()))
+        if any(n not in markersOnly for n in names):
+            # The model in memory serves the seeds; a run reads the file. It may be gone since the
+            # model was loaded, so it is checked (and fetched again) before every run.
+            try:
+                with slicer.util.tryWithErrorDisplay("The SAM 2 model file is missing and could not be downloaded.",
+                                                     waitCursor=True):
+                    options["checkpoint"] = self.logic.ensureCheckpoint(options["model"])
+            except Exception:
+                return
         specs = [dict(self.setSpec(n, options), markers_only=n in markersOnly) for n in names]
         os.makedirs(self.stateDir(), exist_ok=True)
         self.jobPath = os.path.join(self.stateDir(), "job.json")
@@ -1206,17 +1223,43 @@ class ImageMaskingLogic(ScriptedLoadableModuleLogic):
         return True
 
     def checkpointDir(self):
-        d = os.path.join(slicer.app.cachePath, "ImageMasking")
-        os.makedirs(d, exist_ok=True)
-        return d
+        """Where the SAM 2 model files are kept: with the module, as PhotoMasking keeps its weights.
+        Not Slicer's cache folder: every Slicer that starts, also a second window, trims that
+        folder to its size limit, and the models are larger than the limit."""
+        return os.path.join(MODULE_DIR, "Resources", "Models")
+
+    def checkpointPath(self, label):
+        return os.path.join(self.checkpointDir(), engine.SAM2_MODELS[label][0])
 
     def ensureCheckpoint(self, label):
-        fn = engine.SAM2_MODELS[label][0]
-        path = os.path.join(self.checkpointDir(), fn)
-        if not os.path.isfile(path) or os.path.getsize(path) < 1_000_000:
-            slicer.util.showStatusMessage(f"Downloading {fn} ...")
-            slicer.app.processEvents()
-            slicer.util.downloadFile(engine.SAM2_URL + fn, path)
+        """The model file of `label`; downloaded if it is not there. Raises if that fails."""
+        path = self.checkpointPath(label)
+
+        def present():
+            return os.path.isfile(path) and os.path.getsize(path) >= 1_000_000
+
+        if present():
+            return path
+        fn = os.path.basename(path)
+        os.makedirs(self.checkpointDir(), exist_ok=True)
+        # Under a name of its own first: another Slicer window may be downloading the same model,
+        # and a run must never read a file that is still being written.
+        part = f"{path}.{os.getpid()}.part"
+        slicer.util.showStatusMessage(f"Downloading {fn} ...")
+        slicer.app.processEvents()
+        if present():  # fetched by something that was waiting to run in this window
+            slicer.util.showStatusMessage("")
+            return path
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+            if not slicer.util.downloadFile(engine.SAM2_URL + fn, part) or os.path.getsize(part) < 1_000_000:
+                raise RuntimeError(f"{fn} could not be downloaded.")
+            os.replace(part, path)
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+            slicer.util.showStatusMessage("")
         return path
 
 
