@@ -936,6 +936,11 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         # Sets may have been masked (and markers found) since the folder was chosen.
         self.refreshScaleSets()
         self.scheduleMemoryEstimate()
+        if self.webODMManager is not None:
+            # another Slicer window may have sent, finished or removed jobs meanwhile
+            self.webODMManager.saveJobs()
+            self.webODMManager.showJobs()
+            self.webODMManager._watch()
 
     def onMarkerLayoutChanged(self, path):
         slicer.app.settings().setValue("ODM/markerLayoutPath", path)
@@ -1153,13 +1158,22 @@ class ODMManager:
         self.widget = widget
         # Every job sent from here (ODMLib/jobs.py), kept across sessions.
         self.jobsPath = os.path.join(os.path.dirname(slicer.app.slicerUserSettingsFilePath), "ODM", "jobs.json")
-        self.jobs = jobs.after_restart(jobs.load(self.jobsPath))
+        # The saved list is shared by every Slicer window of this user. A job is worked on (uploaded, asked
+        # about, downloaded, changed) only by the window that holds its lock: job id -> jobs.Lock.
+        self.locks = {}
+        self.removed = set()                              # ids taken off the list here, until that is saved
+        self.jobs = []
         # job id -> (process, "submit" or "fetch", its folder, [output not yet ended by a newline])
         self.work = {}
         self.shownJobId = None
         self.jobTimer = qt.QTimer()
         self.jobTimer.setInterval(5000)
         self.jobTimer.connect('timeout()', self.pollJobs)
+        self.saveJobs()                                   # nothing of this window's yet: reads the saved list
+        for job in list(self.jobs):
+            if job["state"] in jobs.OPEN:
+                self.adopt(job)                           # those no other window is working on
+        self.saveJobs()
         self.showJobs()
         self._watch()
 
@@ -1186,10 +1200,13 @@ class ODMManager:
         """
         Launch NodeODM container with GPU support on port 3002
         """
+        busy = self.busyOnLocalNode()
         proceed = slicer.util.confirmYesNoDisplay(
             "This action will ensure nodeodm:gpu is installed (pull if needed), "
             "stop any running container on port 3002, and launch a new one.\n\n"
-            "Proceed?"
+            + (f"The node that is running now is working on: {', '.join(busy)}.\n"
+               "Stopping it ends these jobs.\n\n" if busy else "")
+            + "Proceed?"
         )
         if not proceed:
             slicer.util.infoDisplay("Launch NodeODM canceled by user.")
@@ -1297,12 +1314,10 @@ class ODMManager:
         """
         Stop the running NodeODM container on port 3002
         """
-        jobInProgress = any(job["state"] in jobs.OPEN and job["node"]["ip"] in ("127.0.0.1", "localhost")
-                            and int(job["node"]["port"]) == 3002 for job in self.jobs)
-
-        if jobInProgress:
+        busy = self.busyOnLocalNode()
+        if busy:
             proceed = slicer.util.confirmYesNoDisplay(
-                "A WebODM task appears to be in progress. Stopping the node now will cancel that task.\n\n"
+                f"The node is working on: {', '.join(busy)}.\nStopping it now ends these jobs.\n\n"
                 "Do you want to continue?"
             )
             if not proceed:
@@ -1328,6 +1343,27 @@ class ODMManager:
         except Exception as e:
             slicer.util.errorDisplay(f"Failed to stop container:\n{str(e)}")
 
+    LOCAL_NODE = {"ip": "127.0.0.1", "port": 3002, "token": ""}
+
+    def busyOnLocalNode(self):
+        """Names of the jobs the node on this machine is working on or has waiting, whichever Slicer window
+        sent them: the node itself is asked, and the saved list adds what is still uploading to it or
+        downloading from it."""
+        names = []
+        try:
+            for uuid in jobs.task_list(self.LOCAL_NODE, timeout=3):
+                info = jobs.task_info(self.LOCAL_NODE, uuid, timeout=3)
+                if info["state"] in jobs.ON_NODE:
+                    names.append(info["name"] or uuid[:8])
+        except (jobs.NodeSilent, jobs.NodeError):
+            pass                                          # no node there, or one that cannot say
+        self.saveJobs()                                   # the other windows' jobs, as they are now
+        for job in self.jobs:
+            if (job["state"] in jobs.OPEN and job["node"]["ip"] in ("127.0.0.1", "localhost")
+                    and int(job["node"]["port"]) == self.LOCAL_NODE["port"] and job["name"] not in names):
+                names.append(job["name"])
+        return names
+
     @staticmethod
     def leftOnNode(job):
         """True for a failed job whose task is still on its node, with the files it had made."""
@@ -1338,7 +1374,8 @@ class ODMManager:
         """Cancel is for a job that is still on its way; the other button is for one that is not, and is
         named for what it will do: a failed job is deleted on the node, any other only leaves the list."""
         job = self.selectedJob()
-        self.widget.cancelTaskButton.setEnabled(job is not None and job["state"] in jobs.OPEN)
+        self.widget.cancelTaskButton.setEnabled(job is not None and job["state"] in jobs.OPEN
+                                                and not job.get("_elsewhere"))
         self.widget.removeJobButton.setEnabled(job is not None and job["state"] not in jobs.OPEN)
         text = self.widget.DELETE_FAILED if self.leftOnNode(job) else self.widget.REMOVE_FROM_LIST
         if self.widget.removeJobButton.text != text:
@@ -1549,6 +1586,7 @@ class ODMManager:
             # The file in the images folder is written again by the next job sent from that folder.
             files_to_upload[-1] = shutil.copy(gcpPath, os.path.join(work, os.path.basename(gcpPath)))
         self.jobs.append(job)
+        self.take(job)
         self.startWork(job, "submit", {
             "node": job["node"], "files": files_to_upload, "options": params, "name": shortTaskName,
             # With a scale set, the final cameras are returned as well: the scale check
@@ -1605,11 +1643,81 @@ class ODMManager:
     def selectedJob(self):
         return self.job(self.shownJobId) if self.shownJobId else None
 
+    # ------------------------------------------------------------------ one window per job
+    def owns(self, job):
+        return job["id"] in self.locks
+
+    def take(self, job):
+        """Make this window the one that works on the job. False if another window is."""
+        if job["id"] in self.locks:
+            return True
+        lock = jobs.Lock(os.path.join(os.path.dirname(self.jobsPath), "locks", job["id"] + ".lock"))
+        if not lock.acquire():
+            job["_elsewhere"] = True
+            return False
+        job.pop("_elsewhere", None)
+        self.locks[job["id"]] = lock
+        return True
+
+    def give(self, jobId, forget=False):
+        """Let go of a job; `forget` for one that is off the list."""
+        lock = self.locks.pop(jobId, None)
+        if lock is not None:
+            lock.release()
+            if forget:
+                try:
+                    os.remove(lock.path)
+                except OSError:
+                    pass
+
+    def adopt(self, job):
+        """Take over a job that is on its way and that no window is working on: its window was closed, or
+        this is the first one. The job is read again as that window left it. False if a window has it."""
+        if self.owns(job):
+            return True
+        if not self.take(job):
+            return False
+        saved = jobs.saved_job(self.jobsPath, job["id"])
+        if saved is None:                                 # taken off the list meanwhile
+            self.give(job["id"], forget=True)
+            if job in self.jobs:
+                self.jobs.remove(job)
+            return False
+        jobs.take_over(job, saved)
+        jobs.after_restart([job])
+        return True
+
+    def claim(self, job):
+        """Before this window changes a job that has ended: no other window may be at it, and it must still
+        be what this window shows. If not, the list is brought up to date and nothing is done."""
+        if not self.take(job):
+            slicer.util.infoDisplay("Another Slicer window is working on this job.")
+            return False
+        saved = jobs.saved_job(self.jobsPath, job["id"])
+        if saved == jobs.kept(job):
+            return True
+        if saved is None:
+            self.give(job["id"], forget=True)
+            if job in self.jobs:
+                self.jobs.remove(job)
+        else:
+            jobs.take_over(job, saved)
+        self.saveJobs()
+        self.showJobs()
+        return False
+
     def saveJobs(self):
+        """Write the jobs this window works on to the saved list and take the others from it."""
         try:
-            jobs.save(self.jobsPath, self.jobs)
+            self.jobs[:] = jobs.sync(self.jobsPath, self.jobs, set(self.locks), self.removed)
+            self.removed.clear()
         except Exception as e:
             self.widget.webodmLogTextEdit.append(f"(the job list could not be saved: {e})")
+            return
+        for jobId in [i for i in self.locks if i not in self.work]:
+            job = self.job(jobId)
+            if job is None or job["state"] not in jobs.OPEN:
+                self.give(jobId, forget=job is None)      # a job that has ended needs no window
 
     def showJobs(self, select=None):
         """Bring the table in line with the list; `select` makes that job the selected one."""
@@ -1620,7 +1728,10 @@ class ODMManager:
         try:
             table.setRowCount(len(self.jobs))
             for row, job in enumerate(self.jobs):
-                for column, text in enumerate((job["name"], jobs.node_text(job["node"]), jobs.state_text(job))):
+                state = jobs.state_text(job)
+                if job["state"] in jobs.OPEN and job.get("_elsewhere"):
+                    state += " \u00b7 another window"
+                for column, text in enumerate((job["name"], jobs.node_text(job["node"]), state)):
                     item = table.item(row, column)
                     if item is None:
                         item = qt.QTableWidgetItem()
@@ -1689,8 +1800,10 @@ class ODMManager:
             process.kill()
             process.waitForFinished(2000)
             shutil.rmtree(work, ignore_errors=True)
-        self.jobs = jobs.after_restart(self.jobs)
+        jobs.after_restart([job for job in self.jobs if self.owns(job)])
         self.saveJobs()
+        for jobId in list(self.locks):
+            self.give(jobId)                              # another window, or the next session, takes them over
 
     # ------------------------------------------------------------------ upload and download
     def startWork(self, job, kind, request, work=None):
@@ -1782,7 +1895,10 @@ class ODMManager:
         """Ask the nodes about the jobs they have; start the download of one that has finished."""
         silent = set()
         refusing = {}                                     # node -> the error it answers with
+        self.saveJobs()                                   # what other windows have sent, finished or removed
         for job in list(self.jobs):
+            if job["state"] in jobs.OPEN and not self.adopt(job):
+                continue                                  # another window works on it; saveJobs brings its news
             if job["state"] not in jobs.ON_NODE or job["id"] in self.work:
                 continue
             where = jobs.node_text(job["node"])
@@ -1850,6 +1966,14 @@ class ODMManager:
         job = self.selectedJob()
         if job is None or job["state"] not in jobs.OPEN:
             return
+        if not self.adopt(job):
+            self.showJobs()
+            slicer.util.infoDisplay("Another Slicer window is working on this job.")
+            return
+        if job["state"] not in jobs.OPEN:                 # it had ended when its window went
+            self.saveJobs()
+            self.showJobs()
+            return
         if not slicer.util.confirmYesNoDisplay(
                 f"Cancel '{job['name']}'?\n\nIts files on the node are deleted."):
             return
@@ -1878,8 +2002,14 @@ class ODMManager:
         """Take the selected job off the list. A failed job is first deleted on its node, after a question:
         what it left there can be most of a task's working files. Downloaded results are never touched."""
         job = self.selectedJob()
-        if job is None or job["state"] in jobs.OPEN:
+        if job is None or job["state"] in jobs.OPEN or not self.claim(job):
             return
+        try:
+            self._removeJob(job)
+        finally:
+            self.saveJobs()                               # lets go of the job, whatever was decided
+
+    def _removeJob(self, job):
         if self.leftOnNode(job):
             # A job whose download failed is not a failed reconstruction: its finished results are
             # what would be deleted, so the question says so and offers the download again.
@@ -1920,6 +2050,7 @@ class ODMManager:
             except (jobs.NodeSilent, jobs.NodeError):
                 pass                                      # nothing left there, or nothing to be done about it now
         self.jobs.remove(job)
+        self.removed.add(job["id"])
         self.shownJobId = None
         self.saveJobs()
         self.showJobs()
@@ -2132,6 +2263,7 @@ class ODMManager:
 
     def attachToTask(self, info, inputFolder, dashboardUrl, records=None):
         """Put a task that is already on the node on the list and route its results to disk."""
+        self.saveJobs()                                   # another window may have put it on the list
         known = [job for job in self.jobs if job.get("uuid") == info.uuid]
         if known:
             self.showJobs(select=known[0])
@@ -2152,6 +2284,7 @@ class ODMManager:
         job["_tail"] = [f"'{folderKey}' on {dashboardUrl}", f"  node task UUID: {info.uuid}",
                         f"  results will download to: {job['output_folder']}"]
         self.jobs.append(job)
+        self.take(job)
         self.saveJobs()
         self.showJobs(select=job)
         # Ask now rather than at the next tick: a task that has already finished is downloaded at once.

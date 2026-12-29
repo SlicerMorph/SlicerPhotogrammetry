@@ -25,11 +25,16 @@ A job is a dict:
     record         what the task record beside the results needs (options, scale set, ...)
     undownloaded   True for a job that finished on the node but whose results could not be downloaded
 Keys that start with "_" exist only while the panel is up and are not saved.
+
+Several Slicer windows (processes) of one user share the saved list. Only one of them works on a job at a
+time: the one that holds the job's lock (`Lock`). A window writes the jobs it holds to the saved list and
+takes everything else from it (`sync`), so no window can undo what another has done.
 """
 import json
 import os
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,13 +79,124 @@ def load(path):
         return []
 
 
+def kept(job):
+    """The part of a job that is saved."""
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
 def save(path, jobs):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    kept = [{k: v for k, v in job.items() if not k.startswith("_")} for job in jobs]
-    temporary = path + ".part"
+    temporary = "%s.%d.part" % (path, os.getpid())        # of this process only: another may be saving too
     with open(temporary, "w") as f:
-        json.dump(kept, f, indent=1)
+        json.dump([kept(job) for job in jobs], f, indent=1)
     os.replace(temporary, path)
+
+
+# ------------------------------------------------------------------ several windows, one list
+if os.name == "nt":
+    import msvcrt
+
+    def _lock(f):
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(f):
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock(f):
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(f):
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+class Lock:
+    """A lock between the Slicer windows (processes) of one user, on a file of its own. The system lets go
+    of it when the process that holds it ends, however it ends, so a window that crashed keeps nothing."""
+
+    def __init__(self, path):
+        self.path, self._file = path, None
+
+    def acquire(self, wait=0.0):
+        """True if this process holds the lock now; `wait` is how many seconds to keep trying."""
+        if self._file is not None:
+            return True
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        f = open(self.path, "a+b")
+        end = time.monotonic() + wait
+        while True:
+            try:
+                _lock(f)
+                self._file = f
+                return True
+            except OSError:
+                if time.monotonic() >= end:
+                    f.close()
+                    return False
+                time.sleep(0.05)
+
+    def release(self):
+        f, self._file = self._file, None
+        if f is not None:
+            try:
+                _unlock(f)
+            finally:
+                f.close()
+
+
+def take_over(job, saved):
+    """Make `job` what the saved list says, keeping what only this window knows of it (the "_" keys)."""
+    for key in [k for k in job if not k.startswith("_")]:
+        del job[key]
+    job.update(saved)
+
+
+def saved_job(path, job_id):
+    """The job as the saved list has it now, or None if it is not on it."""
+    for entry in load(path):
+        if entry["id"] == job_id:
+            return entry
+    return None
+
+
+def merge(saved, mine, owned, removed=()):
+    """One list from the saved one and this window's, in the saved order with this window's new jobs last.
+    owned: ids of the jobs this window holds the lock of; removed: ids it has taken off the list.
+    A job this window holds is as this window has it. Every other job is as saved: this window's copy is
+    brought in line (in place), and a job that is no longer saved was taken off by another window."""
+    by_id = {job["id"]: job for job in mine}
+    merged, seen = [], set()
+    for entry in saved:
+        job_id = entry["id"]
+        if job_id in removed:
+            continue
+        seen.add(job_id)
+        job = by_id.get(job_id)
+        if job is None:
+            job = dict(entry)
+        elif job_id not in owned and kept(job) != entry:
+            take_over(job, entry)
+        merged.append(job)
+    return merged + [job for job in mine if job["id"] not in seen and job["id"] in owned]
+
+
+def sync(path, mine, owned=(), removed=(), wait=2.0):
+    """Bring this window's list and the saved one together (`merge`) and save the result if it differs from
+    what is saved. Returns the list. Raises if another window keeps the saved list busy for `wait` seconds."""
+    lock = Lock(path + ".lock")
+    if not lock.acquire(wait):
+        raise RuntimeError("another Slicer window is writing it")
+    try:
+        saved = load(path)
+        merged = merge(saved, mine, owned, removed)
+        if [kept(job) for job in merged] != saved:
+            save(path, merged)
+        return merged
+    finally:
+        lock.release()
 
 
 def after_restart(jobs):
