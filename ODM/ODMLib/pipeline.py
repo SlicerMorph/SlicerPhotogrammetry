@@ -1,9 +1,11 @@
 """The reconstruction pipeline a NodeODM container launched by this module runs (no Slicer dependency).
 
 ODM is made for aerial surveys. For specimens photographed on a turntable it is slow and, with
-several cameras or specimen poses in one task, sometimes wrong without saying so. The container
-is therefore started with corrected copies of some of ODM's own Python files, a few helper files
-beside them, and a few environment variables. Nothing in the image is changed.
+several cameras or specimen poses in one task, sometimes wrong without saying so. The module
+therefore runs its own image: the NodeODM image with corrected copies of some of ODM's own Python
+files, a few helper files beside them, and a few environment variables (built by
+ODM/docker/build_image.py). Such a node reports PIPELINE_VERSION among its task options, so it is
+recognised wherever it runs.
 
 What the copies do (one generator per item in odmpatches/, each describing its measurements):
 
@@ -21,9 +23,13 @@ What the copies do (one generator per item in odmpatches/, each describing its m
     the mesh cell is set from the size of a depth-map pixel on the specimen; the mesher gets one
       weighted point per cell; the face count follows the surface instead of a fixed number
 
-The copies are generated from the files of the image itself every time a node is launched, so
-they always match the ODM version in the image. Each generator refuses to write anything if the
-file it works on is not laid out as it expects; then no copy is used at all and the launch says so.
+The copies are generated from the files of the base image itself, so they always match the ODM
+version in it. Each generator refuses to write anything if the file it works on is not laid out as
+it expects; then no copy is used at all.
+
+For developers: with SLICERPHOTOGRAMMETRY_ODM_DEV=1 in the environment of the Slicer process,
+'Launch NodeODM' does not use the built image. It generates the copies at launch and starts the
+base image with them mounted over its own files, so a changed generator is tried without a build.
 """
 
 import contextlib
@@ -37,7 +43,21 @@ import sys
 # The image every correction was written and tested against (ODM 3.5.6, built 2025-10-22), named by its digest:
 # the `gpu` tag moves (2026-09-24: ODM 3.6.2, with OpenMVS in another place), and a moved tag would put
 # untested software under the corrections without any sign of it.
-IMAGE = "opendronemap/nodeodm@sha256:214fe6a4421fe5283648400e9ce455457bb866c87a20a325fddfd494e4ad482a"
+BASE_IMAGE = "opendronemap/nodeodm@sha256:214fe6a4421fe5283648400e9ce455457bb866c87a20a325fddfd494e4ad482a"
+
+# Version of the corrections. Raise it whenever a generator, FILES or ENVIRONMENT changes: it is how the module
+# tells a node with other corrections from its own.
+PIPELINE_VERSION = "1"
+# The task option whose default value carries PIPELINE_VERSION (odmpatches/taskoptions_patch.py). Never sent.
+VERSION_OPTION = "slicermorph-pipeline"
+
+# The name ODM/docker/build_image.py gives the image it builds, and the image the module starts.
+IMAGE_TAG = f"ghcr.io/slicermorph/photogrammetry-nodeodm:3.5.6-p{PIPELINE_VERSION}"
+# Not published yet: the tag exists only where the image was built. At publication IMAGE is replaced by the
+# published digest (name@sha256:...).
+IMAGE = IMAGE_TAG
+
+DEVELOPER_VARIABLE = "SLICERPHOTOGRAMMETRY_ODM_DEV"
 GENERATORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "odmpatches")
 _OPENDM = "/code/opendm"
 _STAGES = "/code/stages"
@@ -85,7 +105,7 @@ FILES = {
     "export_openmvs.py": (f"{_OPENSFM}/actions/export_openmvs.py", [M_CROP]),
     "objectcrop.py": (f"{_OPENDM}/objectcrop.py", ["def prepare", "def plan"]),
     "gpu.py": (f"{_OPENDM}/gpu.py", [M_GPU]),
-    "config.py": (f"{_OPENDM}/config.py", [M_TASK, "--fit-disk-gb", "--fit-memory-gb"]),
+    "config.py": (f"{_OPENDM}/config.py", [M_TASK, "--fit-disk-gb", "--fit-memory-gb", f"--{VERSION_OPTION}"]),
     "mvstex.py": (f"{_STAGES}/mvstex.py", [M_FUSION, M_FIT]),
     "fusemem.py": (f"{_OPENDM}/fusemem.py", ["def texture_threads", "def wanted"]),
     "threadcap.py": (f"{_OPENDM}/threadcap.py", ["def dense_threads", "def undistort_workers"]),
@@ -154,7 +174,7 @@ def _check(path, markers):
     return f"{os.path.basename(path)} lacks {missing}" if missing else None
 
 
-def build(folder, image=IMAGE):
+def build(folder, image=BASE_IMAGE):
     """Generate the files of FILES into `folder`. Returns (folder, None) or (None, reason).
 
     A step that patches a file an earlier step has patched starts from that step's output; every
@@ -228,7 +248,7 @@ def build(folder, image=IMAGE):
         ("graphics card asked, not assumed", "gpucheck_patch.py", [s("gpu.py"), image],
          s("gpu.py"), [M_GPU]),
         # /code/opendm/config.py
-        ("task options of the module's own", "taskoptions_patch.py", [s("config.py"), image],
+        ("task options of the module's own", "taskoptions_patch.py", [s("config.py"), image, PIPELINE_VERSION],
          s("config.py"), [M_TASK]),
         # /code/run.py
         ("only the results kept after a finished run", "keepresults_patch.py", [s("keep"), image],
@@ -292,6 +312,20 @@ def docker_arguments(folder):
     return args
 
 
+def developer_launch():
+    """True when nodes are to be launched from BASE_IMAGE with the copies mounted (see the top of this file)."""
+    return os.environ.get(DEVELOPER_VARIABLE) == "1"
+
+
+def node_pipeline_version(options):
+    """Version of the corrections a node has, from the task options it reports (pyodm Node.options()), or None
+    when it has none."""
+    for option in options:
+        if option.name == VERSION_OPTION:
+            return str(option.value)
+    return None
+
+
 def gpu_device_arguments():
     """`docker run` arguments that name the graphics cards' device files (to be given together with --gpus).
 
@@ -349,20 +383,3 @@ def local_container_on_port(port):
         return None
     ids = done.stdout.split() if done.returncode == 0 else []
     return ids[0] if ids else None
-
-
-def container_runs_pipeline(container_id):
-    """True/False: whether the container was started with the pipeline. None if it cannot be told."""
-    script = (
-        "import os,sys\n"
-        f"t=open('{_OPENDM}/osfm.py').read()\n"
-        f"ok={M_BLOCK!r} in t and os.path.isfile('{_OPENDM}/fusemem.py') and os.environ.get('ODM_MASK_FEATURES')=='1'\n"
-        "sys.exit(0 if ok else 3)\n")
-    try:
-        done = subprocess.run(["docker", "exec", container_id, "python3", "-c", script],
-                              capture_output=True, text=True, timeout=30)
-    except Exception:
-        return None
-    if done.returncode == 0:
-        return True
-    return False if done.returncode == 3 else None

@@ -6,6 +6,7 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
   ${MODULE_NAME}Lib/__init__.py
   ${MODULE_NAME}Lib/pipeline.py
+  ${MODULE_NAME}Lib/jobs.py
   ${MODULE_NAME}Lib/odmpatches/blockjoin.py
   ${MODULE_NAME}Lib/odmpatches/blockjoin_patch.py
   ${MODULE_NAME}Lib/odmpatches/densethreads_patch.py
@@ -18,6 +19,8 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}Lib/odmpatches/fusemem_patch.py
   ${MODULE_NAME}Lib/odmpatches/gpucheck_patch.py
   ${MODULE_NAME}Lib/odmpatches/keepcameras_patch.py
+  ${MODULE_NAME}Lib/odmpatches/keepresults.py
+  ${MODULE_NAME}Lib/odmpatches/keepresults_patch.py
   ${MODULE_NAME}Lib/odmpatches/matchproc_patch.py
   ${MODULE_NAME}Lib/odmpatches/meshcell_helper.py
   ${MODULE_NAME}Lib/odmpatches/meshcell_patch.py

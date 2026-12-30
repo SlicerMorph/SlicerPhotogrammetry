@@ -574,7 +574,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.webODMManager = ODMManager(widget=self)
 
     def pipelineFolder(self):
-        """Where the copies of ODM's files that a launched node uses are kept (per user)."""
+        """Where a developer launch (pipeline.developer_launch) keeps its copies of ODM's files (per user)."""
         settingsFolder = os.path.dirname(slicer.app.slicerUserSettingsFilePath)
         return os.path.join(settingsFolder, "ODM", "pipeline")
 
@@ -1202,7 +1202,7 @@ class ODMManager:
         """
         busy = self.busyOnLocalNode()
         proceed = slicer.util.confirmYesNoDisplay(
-            "This action will ensure nodeodm:gpu is installed (pull if needed), "
+            "This action will download the NodeODM image if needed, "
             "stop any running container on port 3002, and launch a new one.\n\n"
             + (f"The node that is running now is working on: {', '.join(busy)}.\n"
                "Stopping it ends these jobs.\n\n" if busy else "")
@@ -1219,10 +1219,15 @@ class ODMManager:
             slicer.util.warningDisplay(f"Docker not found or not in PATH.\nError: {str(e)}")
             return
         
+        # The module's own image, which has the corrections to ODM in it. A developer launch starts the
+        # base image instead and mounts them (see ODMLib/pipeline.py).
+        developer = pipeline.developer_launch()
+        image = pipeline.BASE_IMAGE if developer else pipeline.IMAGE
+
         # Check if image exists, pull if needed
         try:
             check_process = subprocess.run(
-                ["docker", "images", "-q", pipeline.IMAGE],
+                ["docker", "images", "-q", image],
                 capture_output=True,
                 text=True,
                 check=True
@@ -1231,16 +1236,16 @@ class ODMManager:
             if not image_id:
                 slicer.util.infoDisplay("The NodeODM image is not on this computer yet; downloading it (about 9 GB, this may take a while).")
                 pull_process = subprocess.run(
-                    ["docker", "pull", pipeline.IMAGE],
+                    ["docker", "pull", image],
                     text=True
                 )
                 if pull_process.returncode != 0:
-                    slicer.util.errorDisplay("Failed to pull nodeodm:gpu image. Check logs.")
+                    slicer.util.errorDisplay(f"Failed to download the NodeODM image {image}. Check logs.")
                     return
                 else:
-                    slicer.util.infoDisplay("Successfully pulled nodeodm:gpu.")
+                    slicer.util.infoDisplay("NodeODM image downloaded.")
         except subprocess.CalledProcessError as e:
-            slicer.util.errorDisplay(f"Error checking nodeodm:gpu status: {str(e)}")
+            slicer.util.errorDisplay(f"Error checking for the NodeODM image: {str(e)}")
             return
         
         # Stop any existing containers on port 3002
@@ -1263,27 +1268,27 @@ class ODMManager:
             slicer.util.infoDisplay("Creating local WebODM folder...")
             os.makedirs(local_folder, exist_ok=True)
         
-        # The container runs ODM with corrected copies of some of ODM's own files, made
-        # from the image at every launch (see ODMLib/pipeline.py).
-        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
-        try:
-            pipelineFolder, pipelineProblem = pipeline.build(self.widget.pipelineFolder())
-        finally:
-            qt.QApplication.restoreOverrideCursor()
-        if pipelineFolder is None:
-            proceed = slicer.util.confirmYesNoDisplay(
-                "This module's corrections to ODM could not be prepared for the installed "
-                f"nodeodm:gpu image:\n{pipelineProblem}\n\n"
-                "The node can be launched with ODM as it is. Reconstructions then take several "
-                "times longer and use more memory, and photo sets taken from different camera "
-                "positions or specimen poses can be joined wrongly (the specimen appears twice) "
-                "without any error.\n\nLaunch the node with ODM as it is?"
-            )
-            if not proceed:
-                return
+        pipelineFolder = None
+        if developer:
+            qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+            try:
+                pipelineFolder, pipelineProblem = pipeline.build(self.widget.pipelineFolder())
+            finally:
+                qt.QApplication.restoreOverrideCursor()
+            if pipelineFolder is None:
+                proceed = slicer.util.confirmYesNoDisplay(
+                    "This module's corrections to ODM could not be prepared for the base "
+                    f"NodeODM image:\n{pipelineProblem}\n\n"
+                    "The node can be launched with ODM as it is. Reconstructions then take several "
+                    "times longer and use more memory, and photo sets taken from different camera "
+                    "positions or specimen poses can be joined wrongly (the specimen appears twice) "
+                    "without any error.\n\nLaunch the node with ODM as it is?"
+                )
+                if not proceed:
+                    return
 
         # Launch container with volume mount
-        slicer.util.infoDisplay("Launching nodeodm:gpu container on port 3002...")
+        slicer.util.infoDisplay("Launching NodeODM container on port 3002...")
         cmd = [
             "docker", "run", "--rm", "-d",
             # NodeODM runs without an access token, so publish it on this machine only.
@@ -1298,7 +1303,7 @@ class ODMManager:
         ]
         if pipelineFolder:
             cmd += pipeline.docker_arguments(pipelineFolder)
-        cmd.append(pipeline.IMAGE)
+        cmd.append(image)
         try:
             subprocess.run(cmd, check=True)
             slicer.util.infoDisplay("WebODM launched successfully on port 3002.")
@@ -1395,6 +1400,28 @@ class ODMManager:
             self.widget.launchWebODMTaskButton.setEnabled(True)
             self._updateTaskButtons()
 
+    def confirmNodePipeline(self, node, onThisComputer):
+        """False when the node does not have this module's corrections and the user does not want the task
+        sent to it. A node that cannot say what it has is not asked about."""
+        try:
+            version = pipeline.node_pipeline_version(node.options())
+        except Exception:
+            return True
+        if version == pipeline.PIPELINE_VERSION:
+            return True
+        if version is not None:
+            return slicer.util.confirmYesNoDisplay(
+                f"This NodeODM node has version {version} of this module's corrections to ODM; "
+                f"this module expects version {pipeline.PIPELINE_VERSION}.\n\n"
+                "Run the task on this node anyway?")
+        return slicer.util.confirmYesNoDisplay(
+            "This NodeODM node does not have this module's corrections, so it runs ODM as it is.\n\n"
+            "The task will take several times longer and use more memory, and photo sets "
+            "taken from different camera positions or specimen poses can be joined wrongly "
+            "(the specimen appears twice) without any error.\n\n"
+            + ("'Launch NodeODM' restarts the node with this module's corrections.\n\n" if onThisComputer else "")
+            + "Run the task on this node as it is?")
+
     def _runWebODMTask(self):
         try:
             from pyodm import Node
@@ -1423,22 +1450,13 @@ class ODMManager:
             slicer.util.warningDisplay("No masked images (JPG/JPEG or PNG) found in input folder.")
             return
 
-        # A node on this computer that was started without the pipeline (by an older
-        # version of this module, or by hand) runs ODM as it is.
-        if node_ip in ("127.0.0.1", "localhost"):
+        # Any node, here or elsewhere, is asked which corrections it has.
+        onThisComputer = node_ip in ("127.0.0.1", "localhost")
+        if not self.confirmNodePipeline(node, onThisComputer):
+            return
+
+        if onThisComputer:
             containerId = pipeline.local_container_on_port(node_port)
-            if containerId and pipeline.container_runs_pipeline(containerId) is False:
-                proceed = slicer.util.confirmYesNoDisplay(
-                    "This NodeODM node was not started by this version of the module, so it runs "
-                    "ODM as it is.\n\n"
-                    "The task will take several times longer and use more memory, and photo sets "
-                    "taken from different camera positions or specimen poses can be joined wrongly "
-                    "(the specimen appears twice) without any error.\n\n"
-                    "'Launch NodeODM' restarts the node with this module's corrections.\n\n"
-                    "Run the task on this node as it is?"
-                )
-                if not proceed:
-                    return
             # A node that has lost its graphics card still accepts tasks and finishes them,
             # on the processor, without any error.
             gpuWanted = self.widget.factorComboBoxes["no-gpu"].currentText.lower() != "true"
@@ -1512,7 +1530,7 @@ class ODMManager:
                 known = set()
             if not {"fit-disk-gb", "fit-memory-gb"} <= known:
                 if not slicer.util.confirmYesNoDisplay(
-                        "This node cannot keep to limits; only one started with 'Launch NodeODM' here can.\n\n"
+                        "This node cannot keep to limits; only one with this module's corrections can.\n\n"
                         "Send the task without limits?"):
                     return
                 limits = None
