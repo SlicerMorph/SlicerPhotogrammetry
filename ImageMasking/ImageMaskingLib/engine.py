@@ -338,6 +338,7 @@ class SeedPredictor:
         self.key = None
         self.scale = 1.0
         self.full_shape = None
+        self.steps = []  # [(point, SAM 2's small answer after that point)] of the image shown
 
     def set_image(self, key, rgb, full_shape):
         """rgb: HxWx3 uint8, at any resolution (typically already reduced);
@@ -350,21 +351,41 @@ class SeedPredictor:
             self.predictor.set_image(rgb)
         self.key = key
         self.full_shape = tuple(full_shape)
+        self.steps = []
 
     def predict(self, include_xy, exclude_xy):
         """Points in full-resolution pixels. Returns float32 logits at the working
-        resolution (call full_mask() to get the full-resolution boolean mask)."""
+        resolution (call full_mask() to get the full-resolution boolean mask).
+
+        The points are given to SAM 2 one after the other, each together with its answer so
+        far, which is how SAM 2 is meant to be corrected: a further click then changes the
+        mask where it was put. With all points at once and nothing to start from, every click
+        made SAM 2 decide the whole mask again, and parts came and went elsewhere. The result
+        depends only on the points and their order (specimen points first), so a saved seed
+        gives the same mask when it is opened again."""
         import torch
-        pts = [(x, y, 1) for x, y in include_xy] + [(x, y, 0) for x, y in exclude_xy]
+        pts = [(float(x), float(y), 1) for x, y in include_xy] + [(float(x), float(y), 0) for x, y in exclude_xy]
         if not include_xy:
+            self.steps = []
             return None
-        coords = np.array([[x * self.scale, y * self.scale] for x, y, _ in pts], np.float32)
-        labels = np.array([l for _, _, l in pts], np.int32)
-        multimask = len(pts) == 1  # a single click is ambiguous: take SAM's best guess
+        keep = 0
+        while keep < min(len(self.steps), len(pts)) and self.steps[keep][0] == pts[keep]:
+            keep += 1
+        keep = min(keep, len(pts) - 1)  # the last step is always made: its full answer is not kept
+        del self.steps[keep:]
+        logits = None
         with torch.inference_mode(), autocast(self.device):
-            masks, scores, _ = self.predictor.predict(point_coords=coords, point_labels=labels,
-                                                      multimask_output=multimask, return_logits=True)
-        return np.asarray(masks[int(np.argmax(scores))], np.float32)
+            for n in range(keep, len(pts)):
+                coords = np.array([[x * self.scale, y * self.scale] for x, y, _ in pts[:n + 1]], np.float32)
+                labels = np.array([l for _, _, l in pts[:n + 1]], np.int32)
+                masks, scores, low = self.predictor.predict(
+                    point_coords=coords, point_labels=labels, mask_input=self.steps[n - 1][1] if n else None,
+                    multimask_output=n == 0,  # a single click is ambiguous: take SAM's best guess
+                    return_logits=True)
+                best = int(np.argmax(scores))
+                self.steps.append((pts[n], np.asarray(low[best], np.float32)[None]))
+                logits = masks[best]
+        return np.asarray(logits, np.float32)
 
     def full_mask(self, logits):
         import cv2
