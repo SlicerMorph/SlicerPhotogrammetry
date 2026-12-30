@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2024-2026, SlicerMorph Project
+# Also built into the NodeODM image (SlicerMorph/photogrammetry-nodeodm).
 """fitbudget.py: make a task fit a disk budget and a memory budget with the smallest loss
 (mounted at /code/opendm/fitbudget.py; pure Python, no ODM, OpenSfM, Docker or numpy needed, so the module can call
 plan() before a task is sent). The mechanism behind "Use memory and disk more efficiently for large datasets".

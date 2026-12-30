@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2024-2026, SlicerMorph Project
+# Also built into the NodeODM image (SlicerMorph/photogrammetry-nodeodm).
 """threadcap.py: thread caps that keep thread-dependent steps inside the memory limit (mounted at /code/opendm/threadcap.py;
 also runs on the host: python3 threadcap.py undistort <images folder> <limit GB> <threads>).
 

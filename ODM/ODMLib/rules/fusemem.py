@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2024-2026, SlicerMorph Project
+# Also built into the NodeODM image (SlicerMorph/photogrammetry-nodeodm).
 """Depth-map fusion within a memory budget (helper for the patched ODM openmvs stage; no Slicer dependency).
 
 Why: OpenMVS's DensifyPointCloud loads EVERY depth map of the scene before it fuses them (depth, normal, confidence and

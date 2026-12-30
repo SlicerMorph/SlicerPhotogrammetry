@@ -88,7 +88,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             "texturing-single-material": True,
             "use-3dmesh": True,
             # Not on the panel: a launched node sets the mesh cell from what the photos resolve
-            # (ODMLib/odmpatches/meshcell_helper.py). This value is only the finest cell allowed and
+            # (meshcell_helper.py in the image's repository). This value is only the finest cell allowed and
             # what a run falls back on, and 12 was finer than the photos in every session so far.
             "mesh-octree-depth": 12,
         }
@@ -325,7 +325,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
 
         # Limits for large datasets. Off by default: a task then uses what it needs. Ticked, the task is
         # given a memory and a disk limit and gives up texture detail first, then as little geometry as
-        # needed (ODMLib/odmpatches/fitbudget.py). The limits are offered from the node and can be changed.
+        # needed (ODMLib/rules/fitbudget.py). The limits are offered from the node and can be changed.
         limitsFormLayout = qt.QFormLayout()
         settingsLayout.addLayout(limitsFormLayout)
         self.efficientCheckBox = qt.QCheckBox(memory.SWITCH)
@@ -574,7 +574,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.webODMManager = ODMManager(widget=self)
 
     def pipelineFolder(self):
-        """Where a developer launch (pipeline.developer_launch) keeps its copies of ODM's files (per user)."""
+        """Where a developer launch (pipeline.developer_checkout) keeps its copies of ODM's files (per user)."""
         settingsFolder = os.path.dirname(slicer.app.slicerUserSettingsFilePath)
         return os.path.join(settingsFolder, "ODM", "pipeline")
 
@@ -1221,8 +1221,19 @@ class ODMManager:
         
         # The module's own image, which has the corrections to ODM in it. A developer launch starts the
         # base image instead and mounts them (see ODMLib/pipeline.py).
-        developer = pipeline.developer_launch()
-        image = pipeline.BASE_IMAGE if developer else pipeline.IMAGE
+        image, developerArguments = pipeline.IMAGE, []
+        checkout = pipeline.developer_checkout()
+        if checkout:
+            qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+            try:
+                prepared, problem = pipeline.developer_files(
+                    checkout, self.widget.pipelineFolder(), os.path.dirname(slicer.modules.odm.path))
+            finally:
+                qt.QApplication.restoreOverrideCursor()
+            if prepared is None:
+                slicer.util.errorDisplay(f"The corrections could not be prepared from {checkout}:\n{problem}")
+                return
+            image, developerArguments = prepared
 
         # Check if image exists, pull if needed
         try:
@@ -1268,25 +1279,6 @@ class ODMManager:
             slicer.util.infoDisplay("Creating local WebODM folder...")
             os.makedirs(local_folder, exist_ok=True)
         
-        pipelineFolder = None
-        if developer:
-            qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
-            try:
-                pipelineFolder, pipelineProblem = pipeline.build(self.widget.pipelineFolder())
-            finally:
-                qt.QApplication.restoreOverrideCursor()
-            if pipelineFolder is None:
-                proceed = slicer.util.confirmYesNoDisplay(
-                    "This module's corrections to ODM could not be prepared for the base "
-                    f"NodeODM image:\n{pipelineProblem}\n\n"
-                    "The node can be launched with ODM as it is. Reconstructions then take several "
-                    "times longer and use more memory, and photo sets taken from different camera "
-                    "positions or specimen poses can be joined wrongly (the specimen appears twice) "
-                    "without any error.\n\nLaunch the node with ODM as it is?"
-                )
-                if not proceed:
-                    return
-
         # Launch container with volume mount
         slicer.util.infoDisplay("Launching NodeODM container on port 3002...")
         cmd = [
@@ -1301,8 +1293,7 @@ class ODMManager:
             "--name", "slicer-webodm-3002",
             "-v", f"{local_folder}:/var/www/data",
         ]
-        if pipelineFolder:
-            cmd += pipeline.docker_arguments(pipelineFolder)
+        cmd += developerArguments
         cmd.append(image)
         try:
             subprocess.run(cmd, check=True)

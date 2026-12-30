@@ -1,7 +1,7 @@
 """Expected peak memory of a reconstruction, worked out from the photos before the task is sent (no Slicer dependency).
 
-The numbers come from the rules the pipeline itself applies during the run (odmpatches/threadcap.py and
-odmpatches/fusemem.py are loaded from here, so the two cannot drift apart). Four steps can hold the peak:
+The numbers come from the rules the pipeline itself applies during the run (rules/threadcap.py and
+rules/fusemem.py are loaded from here, so the two cannot drift apart). Four steps can hold the peak:
 
   feature detection   about 1.1 GB per worker, 35 GB at most (measured 13-35 GB with 16-128 threads, 16-24 MP photos)
   undistortion        0.032 GB x megapixels x worker processes
@@ -9,7 +9,7 @@ odmpatches/fusemem.py are loaded from here, so the two cannot drift apart). Four
   merging depth maps  every depth map is loaded at once: 28 bytes per depth pixel plus the points; independent of threads
   texturing           15 GB + 16 bytes x faces x photos + 0.010 GB x megapixels x threads
 
-The depth-map and merge steps work on each photo cut to the rectangle around its mask (odmpatches/objectcrop.py; the
+The depth-map and merge steps work on each photo cut to the rectangle around its mask (rules/objectcrop.py; the
 rectangles are worked out here with the same function), so their megapixels are those of the rectangles. Feature
 detection, undistortion and texturing use the whole photos.
 
@@ -41,7 +41,7 @@ model is deleted afterwards. Merging in groups keeps extra copies only when the 
 measurement, 9% more); photos cut to their mask are not cut a second time.
 
 Limits ("Use memory and disk more efficiently for large datasets"): a task may be given a disk and a memory limit
-(the task options fit-disk-gb / fit-memory-gb). What it then gives up is worked out by odmpatches/fitbudget.py,
+(the task options fit-disk-gb / fit-memory-gb). What it then gives up is worked out by rules/fitbudget.py,
 the rule the task itself applies, loaded from here: texture before geometry, geometry by the smallest factor.
 estimate() and disk() follow that plan when limits are given. Measured on the cloud node, primate, 720 photos
 (full detail 85.6 GB memory, 89.6 GB disk, 97.6 min):
@@ -83,9 +83,9 @@ _rules = {}
 
 
 def rules(name):
-    """threadcap or fusemem, as mounted into the container."""
+    """A file of ODMLib/rules (threadcap, fusemem, ...), as the node has it."""
     if name not in _rules:
-        spec = importlib.util.spec_from_file_location("odmpatches_" + name, os.path.join(HERE, "odmpatches", name + ".py"))
+        spec = importlib.util.spec_from_file_location("odmrules_" + name, os.path.join(HERE, "rules", name + ".py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         _rules[name] = module
@@ -147,7 +147,7 @@ def survey(photos, masks, photo_sample=24, mask_sample=32):
 
 def cut_photos(found, level):
     """(megapixels, object share) of the photos as the depth-map step gets them: cut to the rectangle around the mask
-    by odmpatches/objectcrop.py. Whole photos when there are no masks."""
+    by rules/objectcrop.py. Whole photos when there are no masks."""
     samples = found.get("masks") or []
     if not samples:
         return found["megapixels"], found["share"]
@@ -160,7 +160,7 @@ def cut_photos(found, level):
 
 def fit(found, threads, pc_quality="ultra", mesh_size=3000000, disk_gb=None, memory_gb=None):
     """What a task with these limits gives up, and what it is then expected to need: the plan of
-    odmpatches/fitbudget.py (scale, cell_factor, texture_photos, merge_in_groups, changed, fits, cannot, why)."""
+    rules/fitbudget.py (scale, cell_factor, texture_photos, merge_in_groups, changed, fits, cannot, why)."""
     level = RESOLUTION_LEVEL.get(str(pc_quality), 1)
     mp_cut, share_cut = cut_photos(found, level)
     return rules("fitbudget").plan(found["photos"], found["megapixels"], found["megapixels_max"], found["share"],
