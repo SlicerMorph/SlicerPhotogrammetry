@@ -23,10 +23,9 @@ PIPELINE_VERSION = "1"
 # The task option whose default value carries that version. Never sent.
 VERSION_OPTION = "slicermorph-pipeline"
 
-# The image the module starts.
-# Not published yet: the tag exists only where the image was built. At publication IMAGE is replaced by the
-# published digest (name@sha256:...).
-IMAGE = "ghcr.io/slicermorph/photogrammetry-nodeodm:3.5.6-p1"
+# The image the module starts (tag 3.5.6-p1: ODM 3.5.6 with version 1 of the corrections), named by its digest
+# so that a moved tag cannot put another pipeline under the module without any sign of it.
+IMAGE = "ghcr.io/slicermorph/photogrammetry-nodeodm@sha256:6d35c89dfe3c1a3fbfb9cc00a16e74ea99c4f15827bc960847da7c46daecd441"
 
 DEVELOPER_VARIABLE = "SLICERPHOTOGRAMMETRY_ODM_DEV"
 
