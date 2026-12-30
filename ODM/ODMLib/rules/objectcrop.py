@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2024-2026, SlicerMorph Project
 # Also built into the NodeODM image (SlicerMorph/photogrammetry-nodeodm).
-# Licence to be decided before publication: used_level() restates a rule of OpenMVS (AGPL-3.0).
 """objectcrop.py: OpenMVS is given only the part of each undistorted photo that holds the object
 (mounted at /code/opendm/objectcrop.py; no Slicer dependency, no ODM or OpenSfM import).
 
