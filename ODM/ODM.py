@@ -519,6 +519,10 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         jobsFormLayout.addRow(self.webodmLogTextEdit)
 
         self.importModelButton = qt.QPushButton("Import Reconstructed Model")
+        self.importModelButton.setToolTip(
+            "Loads the model of the selected job once it has finished.\n"
+            "With no job selected: the newest model in the masked images folder."
+        )
         jobsFormLayout.addRow(self.importModelButton)
         
         # #
@@ -1376,6 +1380,14 @@ class ODMManager:
         text = self.widget.DELETE_FAILED if self.leftOnNode(job) else self.widget.REMOVE_FROM_LIST
         if self.widget.removeJobButton.text != text:
             self.widget.removeJobButton.text = text
+        # Import loads the selected job's own model, so it waits for that job to have one. Without this a
+        # job still running had the newest results folder loaded instead: the model of an earlier run.
+        self.widget.importModelButton.setEnabled(job is None or self.modelOf(job) is not None)
+
+    @staticmethod
+    def modelOf(job):
+        """The model file of a finished job, or None."""
+        return jobs.model_file(job["output_folder"]) if job["state"] == jobs.DONE else None
 
     def onRunWebODMTask(self):
         """
@@ -2322,10 +2334,16 @@ class ODMManager:
         Import the reconstructed 3D model (OBJ) into Slicer
         """
         job = self.selectedJob()
-        if job is not None and job["state"] == jobs.DONE and jobs.model_file(job["output_folder"]):
-            self._importModel(jobs.model_file(job["output_folder"]))
+        if job is not None:
+            # Only this job's own model: never the results of another run in the same folder.
+            model = self.modelOf(job)
+            if model:
+                self._importModel(model)
+            else:
+                slicer.util.errorDisplay("The selected job has no model yet.")
             return
 
+        # No job selected: the newest results in the folder, e.g. of a job no longer on the list.
         inputFolder = self.widget.imagesFolder()
         if not inputFolder or not os.path.isdir(inputFolder):
             slicer.util.errorDisplay("No input folder selected.")
