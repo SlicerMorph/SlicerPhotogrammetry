@@ -147,8 +147,8 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.setTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
         self.setTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
         self.setTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
-        self.setTable.setMinimumHeight(130)
         v.addWidget(self.setTable)
+        self.fitSetTable()
 
         # --- image -----------------------------------------------------------
         imageBox = ctk.ctkCollapsibleButton()
@@ -674,6 +674,15 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return text, color, not current, not current, mtext, mtip
         return ("re-run needed" if done else "ready"), qt.QColor(225, 235, 255), True, False, mtext, mtip
 
+    SET_ROWS_SHOWN = (3, 8)  # the table is as tall as its sets, within these; more sets scroll
+
+    def fitSetTable(self):
+        table = self.setTable
+        least, most = self.SET_ROWS_SHOWN
+        rows = min(max(table.rowCount, least), most)
+        table.setFixedHeight(table.horizontalHeader().sizeHint.height()
+                             + rows * table.verticalHeader().defaultSectionSize + 2 * table.frameWidth)
+
     def refreshSetTable(self):
         if not self.sets:
             return
@@ -698,6 +707,7 @@ class ImageMaskingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if name == self.curSet:
                 self.setTable.selectRow(r)
         self.setTable.blockSignals(False)
+        self.fitSetTable()
         toMask = [s for s in self.toRun if s not in self.markersOnly]
         n, k = len(toMask), len(self.markersOnly)
         rerun = any(engine.read_done(os.path.join(self.outputDir.directory, s)) for s in toMask)
