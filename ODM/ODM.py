@@ -295,9 +295,12 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             self.factorComboBoxes[factorName] = combo
             settingRows.append((factorName, parameterTooltips.get(factorName, ""), combo))
 
-        # Max concurrency: one thread per processor core of this computer. A node on another
-        # computer is asked for its own count when the task is sent, and the value is lowered to it.
-        default_concurrency = memory.physical_cores()
+        # Max concurrency: one thread per processor core of this computer, at most 32. Beyond 32 a
+        # task is hardly faster and steps that scale with threads need more memory (primate skull,
+        # 720 photos: 76 min at 32 threads, 73 min at 64; mountain beaver, 320 photos: 14.7 and
+        # 14.2 min, peak memory 18 and 27 GB). A node on another computer is asked for its own
+        # count when the task is sent, and the value is lowered to it.
+        default_concurrency = min(memory.physical_cores(), 32)
 
         self.maxConcurrencySpinBox = qt.QSpinBox()
         self.maxConcurrencySpinBox.setRange(1, max(default_concurrency, os.cpu_count() or 1))
@@ -305,8 +308,8 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         settingRows.append(("max-concurrency",
                             "Threads used. More: faster, and more memory in feature detection,\n"
                             "undistortion and depth maps.\n"
-                            f"Default: {default_concurrency}, the processor cores of this computer; lowered to the\n"
-                            "node's count when the task is sent.",
+                            f"Default: {default_concurrency}, the processor cores of this computer up to 32 (more is\n"
+                            "hardly faster); lowered to the node's count when the task is sent.",
                             self.maxConcurrencySpinBox))
 
         settingsGrid = qt.QGridLayout()
