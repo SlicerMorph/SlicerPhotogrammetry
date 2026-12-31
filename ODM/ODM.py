@@ -154,6 +154,7 @@ class ODMWidget(ScriptedLoadableModuleWidget):
         self.webODMManager = None
 
     # The two names of the one button under the job list (see ODMManager._updateTaskButtons).
+    MOST_THREADS = 32      # max-concurrency never goes above this: more threads are hardly faster and need more memory
     REMOVE_FROM_LIST = "Remove From List"
     DELETE_FAILED = "Delete Failed Job"
 
@@ -295,21 +296,24 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             self.factorComboBoxes[factorName] = combo
             settingRows.append((factorName, parameterTooltips.get(factorName, ""), combo))
 
-        # Max concurrency: one thread per processor core of this computer, at most 32. Beyond 32 a
-        # task is hardly faster and steps that scale with threads need more memory (primate skull,
-        # 720 photos: 76 min at 32 threads, 73 min at 64; mountain beaver, 320 photos: 14.7 and
-        # 14.2 min, peak memory 18 and 27 GB). A node on another computer is asked for its own
-        # count when the task is sent, and the value is lowered to it.
-        default_concurrency = min(memory.physical_cores(), 32)
+        # Max concurrency: one thread per processor core of this computer, and never more than 32.
+        # Beyond 32 a task is hardly faster and the steps that grow with threads need more memory
+        # (primate skull, 720 photos: 76 min at 32 threads, 73 min at 64; mountain beaver, 320
+        # photos: 14.7 and 14.2 min, peak memory 18 and 27 GB). When the task is sent the value is
+        # lowered to the node's processor count, and further when a step that grows with threads
+        # would not fit the node's memory (memory.threads_to_use).
+        default_concurrency = min(memory.physical_cores(), self.MOST_THREADS)
 
         self.maxConcurrencySpinBox = qt.QSpinBox()
-        self.maxConcurrencySpinBox.setRange(1, max(default_concurrency, os.cpu_count() or 1))
+        self.maxConcurrencySpinBox.setRange(1, self.MOST_THREADS)
         self.maxConcurrencySpinBox.setValue(default_concurrency)
         settingRows.append(("max-concurrency",
-                            "Threads used. More: faster, and more memory in feature detection,\n"
-                            "undistortion and depth maps.\n"
-                            f"Default: {default_concurrency}, the processor cores of this computer up to 32 (more is\n"
-                            "hardly faster); lowered to the node's count when the task is sent.",
+                            "Threads used. More: faster, and more memory in feature detection\n"
+                            "and undistortion.\n"
+                            f"Default: {default_concurrency}, the processor cores of this computer. Most: {self.MOST_THREADS}; more is\n"
+                            "hardly faster.\n"
+                            f"Lowered when the task is sent, to the node's processors and, {memory.MIN_THREADS} at\n"
+                            "the least, to what fits the node's memory.",
                             self.maxConcurrencySpinBox))
 
         settingsGrid = qt.QGridLayout()
@@ -774,12 +778,13 @@ class ODMWidget(ScriptedLoadableModuleWidget):
             return None
 
     def memoryEstimate(self, found, resources, threads=None, quality=None, meshSize=None, limits=None):
-        """memory.estimate for the parameters on the panel; threads are limited to the node's processors.
+        """memory.for_node for the parameters on the panel: the estimate of the task as it is sent. Threads
+        are limited to the node's processors and to what fits its memory (est["threads"] of est["threads_set"]).
         limits: (disk GB, memory GB) the task is given, or None."""
         threads = threads or self.maxConcurrencySpinBox.value
         if resources and resources[2]:
             threads = min(threads, resources[2])
-        return memory.estimate(found, threads, quality or self.factorComboBoxes["pc-quality"].currentText,
+        return memory.for_node(found, threads, quality or self.factorComboBoxes["pc-quality"].currentText,
                                int(meshSize or self.factorComboBoxes["mesh-size"].currentText),
                                resources[0] if resources else None, limits)
 
@@ -1515,8 +1520,9 @@ class ODMManager:
                 except ValueError:
                     params[factorName] = chosen_str
 
-        # Never more threads than the node has processors.
+        # Never more threads than the node has processors, or than fit its memory (further down).
         threadNote = None
+        memoryThreadNote = None
         params["max-concurrency"] = self.widget.maxConcurrencySpinBox.value
         if nodeInfo.cpu_cores and params["max-concurrency"] > nodeInfo.cpu_cores:
             threadNote = (f"max-concurrency lowered from {params['max-concurrency']} to {nodeInfo.cpu_cores}, "
@@ -1554,6 +1560,10 @@ class ODMManager:
             found = self.widget.photoSurvey(inputFolder)
             resources = (nodeInfo.total_memory / 2.0 ** 30, nodeInfo.available_memory / 2.0 ** 30, nodeInfo.cpu_cores)
             est = self.widget.memoryEstimate(found, resources, params["max-concurrency"], limits=limits)
+            if est["threads"] < params["max-concurrency"]:
+                memoryThreadNote = (f"max-concurrency lowered from {params['max-concurrency']} to {est['threads']}, "
+                                    "so that the steps that grow with threads fit the node's memory")
+                params["max-concurrency"] = est["threads"]
             memoryNote = "expected memory: " + memory.summary(est, resources[0], resources[1], limits[1] if limits else None)
             question = memory.warning(found, est, params["pc-quality"], params["mesh-size"], resources[0], resources[1], limits)
         except Exception as e:
@@ -1604,7 +1614,7 @@ class ODMManager:
         job["_tail"] = [f"Job '{shortTaskName}' is uploading to {dashboardUrl}",
                         f"  results will download to: {job['output_folder']}",
                         f"  {scaleNote}"]
-        job["_tail"] += [f"  {note}" for note in (threadNote, memoryNote, diskNote, fitNote) if note]
+        job["_tail"] += [f"  {note}" for note in (threadNote, memoryThreadNote, memoryNote, diskNote, fitNote) if note]
         work = tempfile.mkdtemp(prefix="odm_job_")
         if gcpPath:
             # The file in the images folder is written again by the next job sent from that folder.

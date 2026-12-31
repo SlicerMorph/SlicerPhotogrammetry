@@ -1,30 +1,48 @@
 """Expected peak memory of a reconstruction, worked out from the photos before the task is sent (no Slicer dependency).
 
-The numbers come from the rules the pipeline itself applies during the run (rules/threadcap.py and
-rules/fusemem.py are loaded from here, so the two cannot drift apart). Four steps can hold the peak:
+Every step needs a part set by the data and a part per thread, and the task's peak is the largest step:
 
-  feature detection   about 1.1 GB per worker, 35 GB at most (measured 13-35 GB with 16-128 threads, 16-24 MP photos)
-  undistortion        0.032 GB x megapixels x worker processes
-  depth maps          max(10, 0.0025 x photos x megapixels) + 0.028 x megapixels x threads   (an upper envelope)
-  merging depth maps  every depth map is loaded at once: 28 bytes per depth pixel plus the points; independent of threads
-  texturing           15 GB + 16 bytes x faces x photos + 0.010 GB x megapixels x threads
+    GB = MARGIN x (data part + per-thread part x threads)
 
-The depth-map and merge steps work on each photo cut to the rectangle around its mask (rules/objectcrop.py; the
-rectangles are worked out here with the same function), so their megapixels are those of the rectangles. Feature
-detection, undistortion and texturing use the whole photos.
+    step                     data part (GB)               per thread (GB)   what lowers it
+    undistortion             0                            0.032 x MP        fewer threads
+    feature detection        11                           0.4               fewer threads
+    depth maps               4 + 20.7 x M                 0                 smaller depth maps
+    merging the depth maps   0.6 + 9.2 x M                0                 smaller depth maps
+    texturing                5.3 + 1.12 x T + 18.5 x M    0                 texture from fewer photos (T, M of those)
+    texturing, its buffers   9.6                          0.012 x MP        fewer threads
 
-On a node with a known amount of memory the pipeline lowers the thread counts so that the first two stay inside 70% of
-it and texturing inside 80%, and merges the depth maps in groups when one pass would not fit in 70%.
+    T    gigapixels of all the photos sent
+    M    gigapixels inside the masks, at the depth maps' share of the pixels: all of them at pc-quality ultra, 1/4 at
+         high, ..., times scale^2 when the task is given limits
+    MP   megapixels of the largest photo
 
-Checked against finished runs (2026-12-24, 32 threads, peak of the whole run and the step that held it):
-  mountain beaver, 320 photos of 16 MP     estimate 35 GB (features)    measured 31 GB (features)
-  mountain beaver, 576 photos of 16 MP     estimate 35 GB (features)    measured 35 GB (features)
-  primate, 360 photos of 21 MP             estimate 55 GB (texturing)   measured 46 GB (texturing)
-  primate, 720 photos of 21 MP             estimate 87 GB (texturing)   measured 88 GB (texturing)
-Merge step alone, estimate against measured: 9 -> 7, 13 -> 11, 42 -> 40, 81 -> 78 GB.
-Not measured: photos without masks, pc-quality below ultra (taken to scale with the number of depth pixels), nodes with
-less than 115 GB. The face count is not known before the run; it is taken from the object's size in the photos
-(1.25 and 1.31 faces per object pixel on the two setups; 1.4 is used, and ODM's own limit of 2 x mesh-size caps it).
+The table is STEPS below. It was fitted on the 25 runs of memory_runs.json (2026-12-30/31: six specimens, 120-720
+photos of 16-24 MP, masks over 5-27% of the photo, 4-64 threads, pc-quality ultra and high, mesh-size 3,000,000);
+`python3 memory.py` prints the estimate against each. Without a margin it is 3.7 GB (root mean square) from the
+measured peak, at most 6.6 GB under and 9.2 GB over; the same run twice measured 85.2 and 87.9 GB. MARGIN adds 10%
+(Murat, 2026-12-31): with it the estimate is above every measured peak but one (tibia, pc-quality high: 27 against
+31 GB).
+What the table does not explain or cover:
+  - the tibia's undistortion workers held 24-33 GB where every other 24 MP session held 21-25 GB; cause not known;
+  - feature detection is an upper edge, not a fit (7.6-23.4 GB at 32 threads); runs of 2026-12-24 on the cloud node
+    measured 31 and 35 GB there for the mountain beaver, which these runs did not reproduce (14-23 GB);
+  - the buffers of texturing come from one session (mountain beaver, 4-64 threads); with 720 photos texturing was
+    the same at 32 and 64 threads (87.9 and 86.3 GB);
+  - photos without masks (M is then taken as half of T), a mesh-size other than 3,000,000, more than 64 threads.
+
+Threads: threads_to_use() lowers the thread count, never below MIN_THREADS, as far as the steps that grow with
+threads need it to fit the memory the node has installed (or the memory limit). A step whose data part alone does
+not fit is not helped by threads; that takes the limits below. 64 threads instead of 32 made a task 3-4% faster
+(720 photos: 73.0 against 76.3 min; 320 photos: 14.2 against 14.7 min), 16 instead of 32 took 29% longer.
+
+The node sets its own thread counts, merges the depth maps in groups and plans the limits with the rules built
+into its image (rules/threadcap.py, rules/fusemem.py and rules/fitbudget.py, loaded from here so the two cannot
+drift apart): undistortion and the depth maps inside 70% of the node's memory, texturing inside 80%, the merge in
+groups when one pass would not fit in 70%. Those rules still hold the formulas of 2026-12-24 (texturing as
+15 GB + 16 bytes x faces x photos + 0.010 GB x megapixels x threads, 8-19 GB above the texturing measured in these
+runs), so the node gives up somewhat more than it has to. estimate() takes the thread counts, the merge and the
+plan from them and the memory from the table.
 
 Disk space while the task runs (measured on the cloud node, 2026-12-25, working folder sampled every 30 s):
   photos as uploaded  +  4 MB per megapixel of object per photo (undistorted and cut copies)
@@ -68,9 +86,18 @@ RESOLUTION_LEVEL = {"ultra": 1, "high": 2, "medium": 3, "low": 4, "lowest": 5}
 FACES_PER_OBJECT_PIXEL = 1.4
 UNMASKED_SHARE = 0.5          # what the pipeline assumes when there are no masks
 WARN_SHARE_OF_INSTALLED = 0.9
-MIN_THREADS = 4
-FEATURES_GB_PER_WORKER = 1.1
-FEATURES_GB_MOST = 35.0
+MIN_THREADS = 8            # threads_to_use() never goes below this; what still does not fit takes the limits
+MARGIN = 1.10              # on every step
+# GB = MARGIN x (fixed + per_total x T + per_inside x M + (per_thread + per_thread_mp x MP) x threads); see the top
+STEPS = (
+    # step                     fixed  per_total  per_inside  per_thread  per_thread_mp
+    ("undistortion",             0.0,      0.0,        0.0,        0.0,          0.032),
+    ("feature detection",       11.0,      0.0,        0.0,        0.4,          0.0),
+    ("depth maps",               4.0,      0.0,       20.7,        0.0,          0.0),
+    ("merging the depth maps",   0.6,      0.0,        9.2,        0.0,          0.0),
+    ("texturing",                5.3,      1.12,      18.5,        0.0,          0.0),
+    ("texturing",                9.6,      0.0,        0.0,        0.0,          0.012),    # its per-thread buffers
+)
 DISK_BYTES_PER_DEPTH_PIXEL = 46.0
 DISK_MB_PER_OBJECT_MEGAPIXEL = 4.0
 DISK_IN_GROUPS = 1.09      # only without masks
@@ -224,7 +251,8 @@ def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None
 
     found: survey() result. node_gb: memory installed on the node, when known; the thread counts and the merge are
     then limited the way the pipeline will limit them. limits: (disk GB, memory GB) the task is given, 0 or None
-    for none; the estimate is then that of the task as fit() plans it, and the plan is returned under 'plan'."""
+    for none; the estimate is then that of the task as fit() plans it, and the plan is returned under 'plan'.
+    'rows' holds every row of STEPS with its data part, its part per thread and its total, margin included."""
     cap, fuse = rules("threadcap"), rules("fusemem")
     plan = None
     if limits and (limits[0] or limits[1]):
@@ -242,34 +270,22 @@ def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None
     depth_scale = 4.0 ** (1 - level) * scale2  # depth pixels compared with ultra at full size
     threads = max(1, int(threads))
 
-    # feature detection
-    features = min(FEATURES_GB_MOST, FEATURES_GB_PER_WORKER * threads)
-
-    # undistortion
-    workers = cap.undistort_workers(mp, node_gb, threads) if node_gb else threads
-    undistortion = cap.UNDISTORT_PER_MP_WORKER * mp * workers
-
-    # depth maps
+    # what the node's own rules will do: thread counts, the merge in groups (see the top)
+    workers = cap.undistort_workers(mp_max, node_gb, threads) if node_gb else threads
     base = max(cap.BASE_MIN, cap.BASE_PER_PHOTO_MP * n * mp_cut * depth_scale)
     per_thread = cap.DENSE_PER_MP_THREAD * mp_cut * depth_scale
     dense_threads = threads
     dense_gb = rule_gb or (cap.SHARE * node_gb if node_gb else None)
     if dense_gb:
         dense_threads = max(1, min(threads, max(cap.FLOOR, int((dense_gb - base) / per_thread))))
-    depth_maps = base + per_thread * dense_threads
-
-    # merging the depth maps
     pixels = n * mp_cut * 1e6 / 4.0 ** level * scale2
     one_pass = 1.05 * (fuse.FIXED_BYTES + pixels * (fuse.BYTES_PER_DEPTH_PIXEL
                        + fuse.BYTES_PER_POINT * fuse.POINTS_PER_VALID_PIXEL * share_cut)) / 2 ** 30
     merge_gb = rule_gb or (0.70 * node_gb if node_gb else None)
     in_groups = bool(merge_gb) and one_pass > merge_gb
-    merging = merge_gb if in_groups else one_pass
-
-    # texturing
     faces = 2.0 * int(mesh_size)              # ODM's own upper limit
     if masked:
-        # the mesh cell follows the depth-map pixel, so each quality step down quarters the faces (not measured)
+        # the mesh cell follows the depth-map pixel, so each quality step down quarters the faces
         faces = min(faces, FACES_PER_OBJECT_PIXEL * share * mp * 1e6 * depth_scale)
     texture_photos = plan["texture_photos"] if plan else n
     texture_base = fuse.TEX_FIXED_GB + fuse.TEX_BYTES_PER_FACE_PHOTO * faces * texture_photos / 2 ** 30
@@ -278,13 +294,28 @@ def estimate(found, threads, pc_quality="ultra", mesh_size=3000000, node_gb=None
     texture_gb = rule_gb or (0.80 * node_gb if node_gb else None)
     if texture_gb:
         texture_threads = int(max(1, min(threads, (texture_gb - texture_base) // texture_per_thread)))
-    texturing = texture_base + texture_per_thread * texture_threads
 
-    steps = {"feature detection": features, "undistortion": undistortion, "depth maps": depth_maps,
-             "merging the depth maps": merging, "texturing": texturing}
+    # the memory of each step, from the table
+    total = n * mp / 1000.0                       # T
+    inside = total * share * depth_scale          # M
+    used = {"undistortion": workers, "texturing": texture_threads}
+    rows = []
+    for name, fixed, per_total, per_inside, per_thread, per_thread_mp in STEPS:
+        data = per_total * total + per_inside * inside
+        if name == "texturing":
+            data *= texture_photos / float(n)
+        data = MARGIN * (fixed + data)
+        each = MARGIN * (per_thread + per_thread_mp * mp_max)
+        gb = data + each * used.get(name, threads)
+        if name == "merging the depth maps" and in_groups:
+            gb = min(gb, merge_gb)
+        rows.append({"step": name, "data_gb": data, "per_thread_gb": each, "gb": gb})
+    steps = {}
+    for row in rows:
+        steps[row["step"]] = max(steps.get(row["step"], 0.0), row["gb"])
     step = max(steps, key=steps.get)
-    return {"peak_gb": steps[step], "step": step, "steps": steps, "one_pass_gb": one_pass, "in_groups": in_groups,
-            "threads": threads, "masked": masked, "plan": plan,
+    return {"peak_gb": steps[step], "step": step, "steps": steps, "rows": rows, "one_pass_gb": one_pass,
+            "in_groups": in_groups, "threads": threads, "threads_set": threads, "masked": masked, "plan": plan,
             # the settings the pipeline arrives at (changes() compares them with those of a task without limits)
             "scale": plan["scale"] if plan else 1.0, "photos": n, "texture_photos": texture_photos, "faces": faces,
             "dense_threads": dense_threads, "texture_threads": texture_threads}
@@ -361,16 +392,39 @@ def threads_that_fit(found, threads, pc_quality, mesh_size, installed_gb, free_g
     return None
 
 
-UNLIMITED_STEPS = ("feature detection", "undistortion")     # a memory limit does not reduce these; fewer threads do
+def threads_to_use(found, threads, pc_quality="ultra", mesh_size=3000000, installed_gb=None, limits=None):
+    """The thread count a task is sent with: `threads`, lowered as far as the steps that grow with threads need it
+    to fit WARN_SHARE_OF_INSTALLED of the node's memory and the memory limit, never below MIN_THREADS. The memory
+    free at the moment is not counted: a task may wait in the queue behind the one that holds it."""
+    threads = max(1, int(threads))
+    room = [gb for gb in (WARN_SHARE_OF_INSTALLED * installed_gb if installed_gb else None,
+                          limits[1] if limits and limits[1] else None) if gb]
+    if not room or threads <= MIN_THREADS:
+        return threads
+    use = threads
+    for row in estimate(found, threads, pc_quality, mesh_size, installed_gb, limits)["rows"]:
+        if row["per_thread_gb"] > 0 and row["gb"] > min(room):
+            use = min(use, int((min(room) - row["data_gb"]) / row["per_thread_gb"]))
+    return max(MIN_THREADS, use)
+
+
+def for_node(found, threads, pc_quality="ultra", mesh_size=3000000, installed_gb=None, limits=None):
+    """estimate() of the task as it is sent: with the thread count of threads_to_use(). 'threads_set' holds the
+    count that was asked for."""
+    est = estimate(found, threads_to_use(found, threads, pc_quality, mesh_size, installed_gb, limits),
+                   pc_quality, mesh_size, installed_gb, limits)
+    est["threads_set"] = max(1, int(threads))
+    return est
 
 
 def summary(est, installed_gb=None, free_gb=None, limit_gb=None):
     """One line for the panel."""
     text = "%.0f GB needed" % est["peak_gb"]
     text += ", %.0f GB free." % free_gb if installed_gb and free_gb is not None else ". Node not reachable."
+    if est["threads"] < est["threads_set"]:
+        text += " Threads: %d of %d, to fit." % (est["threads"], est["threads_set"])
     if limit_gb and est["peak_gb"] > limit_gb:
-        text += " Over the %.0f GB limit" % limit_gb
-        text += ": lower max-concurrency." if est["step"] in UNLIMITED_STEPS else "."
+        text += " Over the %.0f GB limit." % limit_gb
     if not est["masked"]:
         text += " No masks: rough estimate."
     return text
@@ -381,7 +435,10 @@ def memory_tooltip(est, installed_gb=None, limit_gb=None):
     if installed_gb:
         lines.append("The node has %.0f GB installed." % installed_gb)
     if limit_gb:
-        lines.append("Limit: %.0f GB. It does not reduce feature detection and undistortion; fewer threads do." % limit_gb)
+        lines.append("Limit: %.0f GB." % limit_gb)
+    if est["threads"] < est["threads_set"]:
+        lines.append("%d threads are used instead of %d: with more, a step that grows with threads would not fit. "
+                     "Never fewer than %d." % (est["threads"], est["threads_set"], MIN_THREADS))
     if est["in_groups"]:
         lines.append("The depth maps are merged in groups to fit.")
     return "\n".join(lines)
@@ -398,6 +455,8 @@ def warning(found, est, pc_quality, mesh_size, installed_gb, free_gb, limits=Non
     if fewer:
         lower = estimate(found, fewer, pc_quality, mesh_size, installed_gb, limits)
         lines.append("max-concurrency %d would fit (%.0f GB) and take longer." % (fewer, lower["peak_gb"]))
+    elif max(est["rows"], key=lambda row: row["gb"])["per_thread_gb"] > 0:    # a step that only fewer threads lower
+        lines.append("Fewer than %d threads are not used. It needs a node with more memory." % MIN_THREADS)
     elif not limits:
         lines.append("\"%s\" may make it fit." % SWITCH)
     else:
@@ -432,3 +491,20 @@ def physical_cores():
     except Exception:
         pass
     return os.cpu_count() or 16
+
+
+def check_runs():
+    """[(run, threads, measured GB, estimated GB, step of the estimate)] for the runs the table was fitted on."""
+    import json
+    with open(os.path.join(HERE, "memory_runs.json")) as f:
+        runs = json.load(f)["runs"]
+    out = []
+    for r in runs:
+        est = estimate(dict(r["found"], masks=[], stored_gb=0.0), r["threads"], r["pc_quality"])
+        out.append((r["run"], r["threads"], r["peak_gb"], est["peak_gb"], est["step"]))
+    return out
+
+
+if __name__ == "__main__":
+    for row in check_runs():
+        print("%-32s %3d threads   measured %5.1f GB   estimate %5.1f GB (%s)   %+5.1f" % (row + (row[3] - row[2],)))

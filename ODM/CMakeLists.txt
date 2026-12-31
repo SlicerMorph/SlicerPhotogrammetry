@@ -20,6 +20,7 @@ set(MODULE_PYTHON_SCRIPTS
 set(MODULE_PYTHON_RESOURCES
   Resources/Icons/${MODULE_NAME}.png
   Resources/requirements_${MODULE_NAME}.txt
+  ${MODULE_NAME}Lib/memory_runs.json
   )
 
 #-----------------------------------------------------------------------------

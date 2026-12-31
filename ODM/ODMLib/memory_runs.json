@@ -1,0 +1,205 @@
+{
+ "about": "Peak memory of finished reconstructions, the measurements behind the step table of memory.py. One node container per run on a 128-thread workstation, 2026-12-30/31, image ghcr.io/slicermorph/photogrammetry-nodeodm 3.5.6-p1, mesh-size 3000000, feature-quality ultra unless the run's name says otherwise; memory of the container sampled once a second. peak_gb: the whole run; steps_gb: the container's peak while that step held the most memory. Photos thinned evenly within each set from sessions masked in ImageMasking.",
+ "runs": [
+  {
+   "run": "beaver_82409_320",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 16.34,
+   "steps_gb": {"undistortion": 14.52, "feature detection": 14.24, "depth maps": 7.83, "merging the depth maps": 3.12, "texturing": 16.34}
+  },
+  {
+   "run": "trial6_femur_120",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 120, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1191},
+   "peak_gb": 21.58,
+   "steps_gb": {"undistortion": 21.58, "feature detection": 14.3, "depth maps": 10.94, "merging the depth maps": 3.44, "texturing": 12.66}
+  },
+  {
+   "run": "trial7_tibia_120",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 120, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1924},
+   "peak_gb": 24.4,
+   "steps_gb": {"undistortion": 24.4, "feature detection": 7.63, "depth maps": 14.42, "merging the depth maps": 5.42, "texturing": 17.71}
+  },
+  {
+   "run": "trial6_femur_480",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 480, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.119},
+   "peak_gb": 39.89,
+   "steps_gb": {"undistortion": 23.93, "feature detection": 16.13, "depth maps": 33.11, "merging the depth maps": 11.85, "texturing": 39.89}
+  },
+  {
+   "run": "trial1_primate_120",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 120, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2178},
+   "peak_gb": 21.58,
+   "steps_gb": {"undistortion": 21.58, "feature detection": 15.19, "depth maps": 15.09, "merging the depth maps": 5.89, "texturing": 18.4}
+  },
+  {
+   "run": "skull1_130",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 130, "megapixels": 20.836, "megapixels_max": 24.0, "share": 0.2719},
+   "peak_gb": 21.89,
+   "steps_gb": {"undistortion": 20.89, "feature detection": 15.08, "depth maps": 18.56, "merging the depth maps": 7.09, "texturing": 21.89}
+  },
+  {
+   "run": "trial7_tibia_480",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 480, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2007},
+   "peak_gb": 56.49,
+   "steps_gb": {"undistortion": 33.5, "feature detection": 14.41, "depth maps": 43.56, "merging the depth maps": 18.51, "texturing": 56.49}
+  },
+  {
+   "run": "trial5_calcaneus_480",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 480, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1598},
+   "peak_gb": 44.03,
+   "steps_gb": {"undistortion": 23.71, "feature detection": 16.21, "depth maps": 36.04, "merging the depth maps": 15.27, "texturing": 44.03}
+  },
+  {
+   "run": "trial6_femur_240",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1185},
+   "peak_gb": 22.5,
+   "steps_gb": {"undistortion": 22.5, "feature detection": 15.45, "depth maps": 17.71, "merging the depth maps": 5.84, "texturing": 21.56}
+  },
+  {
+   "run": "trial7_tibia_240",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1959},
+   "peak_gb": 31.27,
+   "steps_gb": {"undistortion": 30.33, "feature detection": 14.32, "depth maps": 24.67, "merging the depth maps": 10.24, "texturing": 31.27}
+  },
+  {
+   "run": "trial5_calcaneus_240",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1601},
+   "peak_gb": 23.86,
+   "steps_gb": {"undistortion": 23.75, "feature detection": 16.65, "depth maps": 19.83, "merging the depth maps": 7.82, "texturing": 23.86}
+  },
+  {
+   "run": "trial1_primate_600",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 600, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2213},
+   "peak_gb": 68.4,
+   "steps_gb": {"undistortion": 24.38, "feature detection": 8.4, "depth maps": 61.86, "merging the depth maps": 26.17, "texturing": 68.4}
+  },
+  {
+   "run": "trial1_primate_720",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 720, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2213},
+   "peak_gb": 85.19,
+   "steps_gb": {"undistortion": 24.07, "feature detection": 15.22, "depth maps": 74.01, "merging the depth maps": 32.28, "texturing": 85.19}
+  },
+  {
+   "run": "trial1_primate_240",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2224},
+   "peak_gb": 31.79,
+   "steps_gb": {"undistortion": 23.61, "feature detection": 16.38, "depth maps": 26.19, "merging the depth maps": 10.59, "texturing": 31.79}
+  },
+  {
+   "run": "trial1_primate_480",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 480, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2238},
+   "peak_gb": 57.97,
+   "steps_gb": {"undistortion": 23.59, "feature detection": 13.86, "depth maps": 49.78, "merging the depth maps": 20.64, "texturing": 57.97}
+  },
+  {
+   "run": "beaver_threads_64",
+   "threads": 64,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 27.37,
+   "steps_gb": {"undistortion": 27.37, "feature detection": 14.73, "depth maps": 9.11, "merging the depth maps": 3.05, "texturing": 22.02}
+  },
+  {
+   "run": "beaver_threads_32",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 18.23,
+   "steps_gb": {"undistortion": 13.82, "feature detection": 18.23, "depth maps": 7.61, "merging the depth maps": 3.04, "texturing": 14.8}
+  },
+  {
+   "run": "beaver_threads_16",
+   "threads": 16,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 14.45,
+   "steps_gb": {"undistortion": 7.2, "feature detection": 14.45, "depth maps": 7.27, "merging the depth maps": 3.05, "texturing": 11.95}
+  },
+  {
+   "run": "beaver_threads_8",
+   "threads": 8,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 12.96,
+   "steps_gb": {"undistortion": 4.2, "feature detection": 12.96, "depth maps": 7.02, "merging the depth maps": 3.11, "texturing": 11.27}
+  },
+  {
+   "run": "beaver_threads_4",
+   "threads": 4,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 11.73,
+   "steps_gb": {"undistortion": 2.45, "feature detection": 11.73, "depth maps": 6.95, "merging the depth maps": 3.06, "texturing": 10.6}
+  },
+  {
+   "run": "beaver_threads_32_free",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 320, "megapixels": 15.925, "megapixels_max": 15.925, "share": 0.0513},
+   "peak_gb": 23.39,
+   "steps_gb": {"undistortion": 13.8, "feature detection": 23.39, "depth maps": 8.03, "merging the depth maps": 3.11, "texturing": 14.99}
+  },
+  {
+   "run": "trial1_720_threads_32_free",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 720, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2213},
+   "peak_gb": 87.89,
+   "steps_gb": {"undistortion": 24.58, "feature detection": 19.88, "depth maps": 73.72, "merging the depth maps": 31.82, "texturing": 87.89}
+  },
+  {
+   "run": "trial1_720_threads_64_free",
+   "threads": 64,
+   "pc_quality": "ultra",
+   "found": {"photos": 720, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.2213},
+   "peak_gb": 86.32,
+   "steps_gb": {"undistortion": 44.74, "feature detection": 16.22, "depth maps": 76.27, "merging the depth maps": 31.64, "texturing": 86.32}
+  },
+  {
+   "run": "tibia_240_pc-quality_high",
+   "threads": 32,
+   "pc_quality": "high",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1959},
+   "peak_gb": 31.13,
+   "steps_gb": {"undistortion": 31.13, "feature detection": 16.05, "depth maps": 8.84, "merging the depth maps": 2.93, "texturing": 14.65}
+  },
+  {
+   "run": "tibia_240_feature-quality_high",
+   "threads": 32,
+   "pc_quality": "ultra",
+   "found": {"photos": 240, "megapixels": 20.958, "megapixels_max": 24.0, "share": 0.1959},
+   "peak_gb": 31.68,
+   "steps_gb": {"undistortion": 31.28, "feature detection": 7.59, "depth maps": 24.3, "merging the depth maps": 10.14, "texturing": 31.68}
+  }
+ ]
+}

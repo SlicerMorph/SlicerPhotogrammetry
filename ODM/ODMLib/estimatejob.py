@@ -94,8 +94,9 @@ def run(request):
             threads = int(request["threads"])
             if resources and resources[2]:
                 threads = min(threads, int(resources[2]))
-            est = memory.estimate(found, threads, request["quality"], int(request["mesh_size"]), installed, limits)
-            plain = memory.estimate(found, threads, request["quality"], int(request["mesh_size"]), installed)
+            # the thread count the task will be sent with: lowered when a step that grows with threads would not fit
+            est = memory.for_node(found, threads, request["quality"], int(request["mesh_size"]), installed, limits)
+            plain = memory.estimate(found, est["threads"], request["quality"], int(request["mesh_size"]), installed)
             plan = est["plan"]
             texts[0] = memory.summary(est, installed, free, limits[1] if limits else None)
             texts[1] = ALARM if memory.exceeds(est, installed, free) or (limits and limits[1] and est["peak_gb"] > limits[1]) else ""
